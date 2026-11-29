@@ -231,6 +231,56 @@ class TubeLocalizationTest(unittest.TestCase):
         np.testing.assert_allclose(map_x[:, 1] - map_x[:, 0], 126, atol=2)
         np.testing.assert_allclose(contour[:, 0], 500, atol=0.1)
 
+    def test_side_edge_restores_short_shoulder_inward_jump_from_interior_glare(self):
+        # Reproduces pipe_20261129_151058_797 cam_180: steady outer silhouette (~53 grad)
+        # while a short (<64-row) interior specular glare 18 px inward (<24 px) spikes
+        # persistent.max*0.44 above the true outer edge, bypassing both jump>=24 and min_rows>=64.
+        frame = np.full((3000, 900), 65, dtype=np.uint8)
+        frame[200:2800, 180:752] = 84  # steady outer silhouette edge at x=751 (~53 Sobel grad)
+        # 50-row bright interior glare ending at x=733 (18 px inward from true edge 751)
+        frame[1350:1400, 695:733] = 245
+
+        body = locate_body(frame, CameraCalibration(180, 752, 200, 2800, 0, search_x=60))
+
+        np.testing.assert_allclose(body.right[1280:1480], 751.0, atol=1.5)
+
+    def test_projection_stabilizes_sub_two_percent_one_sided_width_dip(self):
+        # A 9-px (~1.6% of 572-px width) single-sided edge indentation falls below a 2%
+        # threshold yet bends unwrapped features near the camera edge unless stabilized.
+        frame = np.full((3200, 900), 40, dtype=np.uint8)
+        for row in range(210, 2950):
+            shift = (row - 210) // 110
+            right = 743 if 1400 <= row < 1640 else 752
+            frame[row, 180 + shift:right + shift] = 100
+        calibration = CameraCalibration(180, 752, 210, 2950, 500, search_x=80)
+        body = locate_body(frame, calibration)
+        trim = 5.0
+        rows = np.array([1000, 1520, 2000])
+        fractions = (rows - body.top - trim) / (body.bottom - body.top - 2 * trim)
+
+        map_x, _ = source_coordinates(body, calibration, np.array([0.0, 0.62]), fractions, trim)
+
+        expected_center = 465.5 + (rows - 210) // 110
+        expected_right_sample = expected_center + 0.62 * 286.0
+        np.testing.assert_allclose(map_x[:, 0], expected_center, atol=1.5)
+        np.testing.assert_allclose(map_x[:, 1], expected_right_sample, atol=1.5)
+
+    def test_projection_center_prior_resists_long_one_sided_dropout(self):
+        # Reproduces Template 1 cam_0: a long (~650 row) 45-px single-sided dropout must
+        # not contaminate expected_center and drag the projected centerline off-axis.
+        frame = np.full((6000, 900), 40, dtype=np.uint8)
+        frame[200:5800, 180:752] = 100
+        frame[1200:1850, 707:752] = 40  # 45-px long single-sided dropout
+        calibration = CameraCalibration(180, 752, 200, 5800, 500, search_x=80)
+        body = locate_body(frame, calibration)
+        trim = 5.0
+        rows = np.array([800, 1350, 1525, 1700, 2400])
+        fractions = (rows - body.top - trim) / (body.bottom - body.top - 2 * trim)
+
+        map_x, _ = source_coordinates(body, calibration, np.array([0.0]), fractions, trim)
+
+        np.testing.assert_allclose(map_x[:, 0], 465.5, atol=2.0)
+
     def test_refuses_to_unwrap_when_one_camera_lacks_a_complete_tube(self):
         cases = (
             (),

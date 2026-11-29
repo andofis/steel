@@ -100,13 +100,18 @@ def _restore_outer_edge(
     persistent_floor: float, strength_floor: float,
 ) -> None:
     extent = np.ptp(points)
-    if len(points) <= 300 or extent < 10:
+    if len(points) <= 300 or extent < 6:
         return
     # Signed inward jumps are peaks. Use a wider longitudinal window for a
-    # stripe that suppressed the outer edge for longer than the short pass.
+    # stripe that suppressed the outer edge for longer than the short pass,
+    # and repair shorter 6..24 px transition shoulders when the true outer
+    # silhouette still has full-strength gradient and persistent support.
     long_radius = max(300, len(points) // 12)
     for radius, jump, search, signal_fraction, min_rows in (
-        (150, 30, 5, 1.0, 1), (long_radius, 24, 7, 0.5, 1),
+        (150, 30, 5, 1.0, 1),
+        (long_radius, 24, 7, 0.5, 1),
+        (150, 6, 5, 1.0, 1),
+        (long_radius, 6, 5, 1.0, 1),
         (long_radius, 10, 5, 0.5, 64),
     ):
         if len(points) <= 2 * radius or extent < jump:
@@ -146,7 +151,11 @@ def _side_boundary(
     for _ in range(3):
         cv2.blur(persistent, (1, 133), dst=persistent)
     persistent_floor, strength_floor = 25 / edge_gain, 40 / edge_gain
-    threshold = np.maximum(persistent_floor, persistent.max(axis=1, keepdims=True) * 0.44)
+    # Cap localized interior glare spikes so they cannot push the relative
+    # threshold above a steady outer silhouette edge on those rows.
+    row_max = persistent.max(axis=1, keepdims=True)
+    row_cap = float(np.median(row_max)) * 1.25
+    threshold = np.maximum(persistent_floor, np.minimum(row_max, row_cap) * 0.44)
     candidates = persistent >= threshold
     candidates[:, :2] = False
     candidates[:, 2 * span - 1:] = False
@@ -200,13 +209,12 @@ def _end_curve(
     return np.polynomial.polynomial.polyfit(x[usable], positions[usable], 3).astype(np.float32)
 
 
-def _axial_trend(values: np.ndarray, quantile: float = 0.5) -> np.ndarray:
+def _axial_trend(values: np.ndarray, quantile: float = 0.5, *, radius: int | None = None) -> np.ndarray:
     """Estimate slow changes along the tube without following local edge dropouts."""
     count = len(values)
-    radius = max(16, count // 12)
+    span = max(16, count // 12) if radius is None else max(16, radius)
     knots = np.linspace(0, count - 1, min(25, count), dtype=np.intp)
-    padded = np.pad(values, (radius, radius), mode="edge")
-    samples = [np.quantile(padded[k:k + 2 * radius + 1], quantile) for k in knots]
+    samples = [np.quantile(values[max(0, k - span):min(count, k + span + 1)], quantile) for k in knots]
     return np.interp(np.arange(count), knots, samples).astype(np.float32)
 
 
@@ -214,15 +222,24 @@ def _fit_projection_profile(
     left: np.ndarray, right: np.ndarray, rows: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     width = right[rows] - left[rows]
-    # Local edge dropouts mostly shrink the observed width. Use the wider
-    # part of the local distribution without relying on extreme samples.
-    expected_width = _axial_trend(width, 0.65)
-    tolerance = max(4.0, 0.02 * float(np.median(expected_width)))
+    # Local edge dropouts mostly shrink the observed width. Use a wide window
+    # and upper quantile so sustained or end-adjacent dropouts do not drag the
+    # reference width downward.
+    expected_width = _axial_trend(width, 0.75, radius=max(16, len(width) // 4))
+    tolerance = max(2.5, 0.006 * float(np.median(expected_width)))
     if np.max(np.abs(width - expected_width)) < tolerance:
         return None
 
     row_axis = np.arange(len(left))
-    expected_center = _axial_trend((left[rows] + right[rows]) * 0.5)
+    # Estimate the axial center trend from width-consistent anchor rows so a long
+    # one-sided edge dropout cannot pull the center prior off-axis.
+    raw_center = (left[rows] + right[rows]) * 0.5
+    reliable = np.abs(width - expected_width) <= max(tolerance, 4.0)
+    if reliable.mean() >= 0.35:
+        clean_center = np.interp(rows, rows[reliable], raw_center[reliable]).astype(np.float32)
+    else:
+        clean_center = raw_center
+    expected_center = _axial_trend(clean_center)
     prior = np.interp(row_axis, rows, expected_center).astype(np.float32)
     radius = np.interp(row_axis, rows, expected_width * 0.5).astype(np.float32)
     left_center, right_center = left + radius, right - radius
