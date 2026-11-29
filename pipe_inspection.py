@@ -153,8 +153,17 @@ class PipeInspection:
                 "tolerances": dict(self._limits),
                 "active_template": self._active,
                 "templates": [
-                    {**{key: item[key] for key in ("id", "name", "pipe_id")},
-                     "hole_count": len(item["holes"])} for item in self._templates.values()
+                    {
+                        **{key: item[key] for key in ("id", "name", "pipe_id")},
+                        "hole_count": len(item["holes"]),
+                        "width": item.get("width"),
+                        "height": item.get("height"),
+                        "cut_x": item.get("cut_x", 0),
+                        "backend": item.get("backend", ""),
+                        "surface_image": bool(item.get("surface_image"))
+                        and self._template_image_path(item["id"]).is_file(),
+                    }
+                    for item in self._templates.values()
                 ],
                 "error": self._load_error,
             }
@@ -204,6 +213,67 @@ class PipeInspection:
 
     def _template_image_path(self, template_id):
         return self.index.parent / (self.index.stem + "_images") / (uuid.UUID(template_id).hex + ".png")
+
+    def get_template(self, template_id):
+        if not isinstance(template_id, str) or not template_id:
+            raise ValueError("请指定要查看的模板")
+        with self._condition:
+            template = self._templates.get(template_id)
+            if template is None:
+                raise ValueError("所选模板不存在")
+            has_image = bool(template.get("surface_image")) and self._template_image_path(template_id).is_file()
+            return {
+                "id": template["id"],
+                "name": template["name"],
+                "pipe_id": template["pipe_id"],
+                "width": template["width"],
+                "height": template["height"],
+                "cut_x": template.get("cut_x", 0),
+                "backend": template.get("backend", ""),
+                "hole_count": len(template["holes"]),
+                "surface_image": has_image,
+                "image_url": f"/api/inspection/templates/{template['id']}/image.png" if has_image else "",
+                "holes": [
+                    {
+                        "index": index + 1,
+                        "center": list(hole["center"]),
+                        "contours": hole["contours"],
+                        "area": hole["area"],
+                        "score": hole["score"],
+                    }
+                    for index, hole in enumerate(template["holes"])
+                ],
+            }
+
+    def get_template_image(self, template_id):
+        if not isinstance(template_id, str) or not template_id:
+            raise ValueError("请指定要查看的模板")
+        with self._condition:
+            template = self._templates.get(template_id)
+            if template is None:
+                raise ValueError("所选模板不存在")
+            path = self._template_image_path(template_id)
+            meta = {"width": template["width"], "height": template["height"], "name": template["name"]}
+        if not path.is_file():
+            raise FileNotFoundError("该模板未保存展开原图")
+        return path.read_bytes(), meta
+
+    def delete_template(self, template_id):
+        if not isinstance(template_id, str) or not template_id:
+            raise ValueError("请选择要删除的模板")
+        with self._condition:
+            if self._load_error:
+                raise RuntimeError(self._load_error)
+            if self._enabled or self._recording or self._running or self._closed:
+                raise RuntimeError("请停止流水线并等待当前检测完成后删除模板")
+            if template_id not in self._templates:
+                raise ValueError("所选模板不存在")
+            remaining = {key: value for key, value in self._templates.items() if key != template_id}
+            next_active = next(iter(remaining), "") if self._active == template_id else self._active
+            image_path = self._template_image_path(template_id)
+            self._save_settings(remaining, next_active, self._backend, self._limits)
+        image_path.unlink(missing_ok=True)
+        return self.state()
 
     def record_template(self, name, png, info):
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 60:
@@ -317,8 +387,50 @@ class PipeInspection:
                 template = self._templates[self._active]
                 if template["pipe_id"] == pipe_id:
                     return {
-                        "pipe_id": pipe_id, "status": "template", "template_name": template["name"],
+                        "pipe_id": pipe_id, "status": "template",
+                        "template_id": template["id"], "template_name": template["name"],
                         "width": template["width"], "height": template["height"],
-                        "findings": [dict(hole, kind="ok") for hole in template["holes"]],
+                        "hole_count": len(template["holes"]),
+                        "findings": [
+                            dict(hole, kind="ok", template_index=idx + 1, reference_area=round(float(hole["area"]), 1))
+                            for idx, hole in enumerate(template["holes"])
+                        ],
                     }
             return dict(result) if result else None
+
+
+class PipelineCoordinator:
+    """Coordinate pipeline inspection enablement with camera trigger acquisition."""
+
+    def __init__(self, inspection: PipeInspection, service):
+        self.inspection = inspection
+        self.service = service
+        self._lock = threading.Lock()
+        self._owned_acquisition = False
+
+    def set_enabled(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError("流水线开关必须为布尔值")
+        with self._lock:
+            if enabled:
+                state = self.inspection.set_enabled(True)
+                if self.service.mode != "acquisition":
+                    try:
+                        self.service.start_acquisition()
+                        self._owned_acquisition = True
+                    except Exception:
+                        self.inspection.set_enabled(False)
+                        raise
+                else:
+                    self._owned_acquisition = False
+                return state
+            state = self.inspection.set_enabled(False)
+            if self._owned_acquisition:
+                self._owned_acquisition = False
+                if self.service.mode == "acquisition":
+                    self.service.stop_acquisition()
+            return state
+
+    def release_acquisition(self) -> None:
+        with self._lock:
+            self._owned_acquisition = False

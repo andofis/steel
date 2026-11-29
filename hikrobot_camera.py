@@ -222,6 +222,11 @@ class CameraWorker:
                 self._result("设置最佳包长", self.cam.MV_CC_SetIntValue("GevSCPSPacketSize", int(packet_size)))
         except Exception as exc:
             self.service._log("WARN", "%s 包长设置异常: %s" % (self.runtime.name, exc))
+        try:
+            if hasattr(self.cam, "MV_CC_SetImageNodeNum"):
+                self._result("设置图像缓存节点数", self.cam.MV_CC_SetImageNodeNum(16))
+        except Exception as exc:
+            self.service._log("WARN", "%s 缓存节点设置异常: %s" % (self.runtime.name, exc))
         self._result("注册图像回调", self.cam.MV_CC_RegisterImageCallBackEx(self._callback_type, None), required=True)
         self._result("设置 Mono8 输出", self.cam.MV_CC_SetEnumValueByString("PixelFormat", "Mono8"))
         self._read_current_values()
@@ -437,7 +442,10 @@ class HikRobotService:
         self.preview_condition = threading.Condition()
         self.preview_pause_count = 0
         self.group_lock = threading.Lock()
+        self._unwrap_lock = threading.Lock()
+        self._raw_archive_lock = threading.Lock()
         self.executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hik-save")
+        self.raw_save_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="hik-raw-save")
         self.preview_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hik-preview")
         self.preview_pending = [False] * 4
         self.preview_times = [0.0] * 4
@@ -948,16 +956,24 @@ class HikRobotService:
         })
         timeline.setdefault("unwrap_size", self.unwrap_size)
         finalize_started = add_timeline_event(timeline, "finalize_started")
+        timeline["finalize_started_epoch"] = finalize_started
         timeline["finalize_reason"] = reason
         timeline["no_signal_ms"] = float(self.camera_configs[0].get("no_signal_ms", 80))
         timeline["tail_delay_ms"] = float(self.camera_configs[0].get("tail_delay_ms", 430))
         timeline["stream_align_ms"] = float(self.config.get("stream_align_ms", 1000))
+        if any(packets for packets in session["frames"].values()):
+            self.executor.submit(self._assemble_and_save_session, session)
 
+    def _assemble_and_save_session(self, session: Dict[str, Any]) -> None:
+        timeline = session["timeline"]
+        finalize_started = float(timeline.get("finalize_started_epoch") or time.time())
         assemble_started = time.perf_counter()
         combined: Dict[int, FramePacket] = {}
         camera_timings: Dict[str, Any] = {}
         all_packet_times: List[float] = []
-        for slot, packets in session["frames"].items():
+        raw_frames = session["frames"]
+        for slot in sorted(raw_frames):
+            packets = raw_frames[slot]
             if not packets:
                 camera_timings[CAMERA_NAMES[slot]] = {"frame_count": 0, "rows": 0}
                 continue
@@ -966,25 +982,31 @@ class HikRobotService:
             all_packet_times.extend(packet_times)
             total_height = sum(packet.height for packet in packets)
             if total_height <= 0:
+                packets.clear()
                 continue
+            first_packet = packets[0]
+            last_frame_number = packets[-1].frame_number
+            frame_count = len(packets)
+            joined = b"".join(packet.data for packet in packets)
+            packets.clear()
             combined[slot] = FramePacket(
                 slot=slot,
-                width=packets[0].width,
+                width=first_packet.width,
                 height=total_height,
-                pixel_type=packets[0].pixel_type,
-                data=b"".join(packet.data for packet in packets),
-                captured_at=packets[0].captured_at,
-                frame_number=packets[-1].frame_number,
+                pixel_type=first_packet.pixel_type,
+                data=joined,
+                captured_at=first_packet.captured_at,
+                frame_number=last_frame_number,
             )
             camera_timings[CAMERA_NAMES[slot]] = {
-                "frame_count": len(packets),
+                "frame_count": frame_count,
                 "rows": total_height,
                 "first_frame_at": format_timeline_timestamp(packet_times[0]),
                 "last_frame_at": format_timeline_timestamp(packet_times[-1]),
                 "first_frame_epoch": round(packet_times[0], 3),
                 "last_frame_epoch": round(packet_times[-1], 3),
             }
-            self._log("INFO", "%s 拼接 %d 帧，整管高度 %d 行" % (CAMERA_NAMES[slot], len(packets), total_height))
+            self._log("INFO", "%s 拼接 %d 帧，整管高度 %d 行" % (CAMERA_NAMES[slot], frame_count, total_height))
         assembly_completed = add_timeline_event(timeline, "assembly_completed")
         timeline["camera_timings"] = camera_timings
         last_frame_epoch = max(all_packet_times) if all_packet_times else None
@@ -994,12 +1016,12 @@ class HikRobotService:
         timeline["durations_ms"] = {
             "capture_start_to_last_frame": round((last_frame_epoch - timeline["acquisition_started_at"]) * 1000.0, 2) if last_frame_epoch else 0.0,
             "last_frame_to_finalize": round((finalize_started - last_frame_epoch) * 1000.0, 2) if last_frame_epoch else 0.0,
-            "assembly": round(time.perf_counter() - assemble_started, 4) * 1000.0,
+            "assembly": round((time.perf_counter() - assemble_started) * 1000.0, 2),
         }
         timeline["save_queued_at"] = format_timeline_timestamp(assembly_completed)
         timeline["save_queued_epoch"] = round(assembly_completed, 3)
         if combined:
-            self.executor.submit(self._save_pipe, combined, timeline)
+            self._save_pipe(combined, timeline, _owns_frames=True)
     def trigger_once(self) -> Dict[str, Any]:
         if self.mode != "acquisition":
             raise RuntimeError("请先启动触发采集")
@@ -1343,9 +1365,25 @@ class HikRobotService:
             except Exception as exc:
                 self._log("ERROR", "无法安排孔洞检测 %s: %s" % (info["pipe_id"], exc))
 
-    def _save_pipe(self, frames: Dict[int, FramePacket], timeline: Optional[Dict[str, Any]] = None) -> None:
+    def _save_pipe(
+        self,
+        frames: Dict[int, FramePacket],
+        timeline: Optional[Dict[str, Any]] = None,
+        *,
+        _owns_frames: bool = False,
+    ) -> None:
         complete = len(frames) == 4
-        first_frame_epoch = min(packet.captured_at for packet in frames.values())
+        frame_slots = sorted(frames)
+        frame_meta = {
+            slot: {
+                "width": frames[slot].width,
+                "height": frames[slot].height,
+                "frame_number": frames[slot].frame_number,
+                "captured_at": frames[slot].captured_at,
+            }
+            for slot in frame_slots
+        }
+        first_frame_epoch = min(meta["captured_at"] for meta in frame_meta.values())
         moment = datetime.fromtimestamp(first_frame_epoch)
         prefix = str(self.config.get("folder_prefix", "pipe")).strip() or "pipe"
         for char in '<>:"/\\|?*':
@@ -1363,27 +1401,58 @@ class HikRobotService:
             self.save_pipe_id = pipe_id
             self.save_phase = "preparing"
             self.save_started_at = save_started
+            self.capture_sequence += 1
+            history_item: Dict[str, Any] = {
+                "序号": self.capture_sequence,
+                "文件夹": folder.name,
+                "文件夹路径": str(folder),
+                "图像数量": 0,
+                "预期图像数量": 5,
+                "采集状态": "完整" if complete else "不完整",
+                "归档失败": False,
+                "展开状态": "展开中",
+                "保存状态": "unwrapping",
+                "采集时间": moment.isoformat(timespec="milliseconds"),
+                "完成时间": "",
+                "触发到展开图可见_ms": 0.0,
+                "全部处理总耗时_ms": 0.0,
+            }
+            self.capture_history.append(history_item)
+            if len(self.capture_history) > 200:
+                self.capture_history = self.capture_history[-200:]
         records: List[Dict[str, Any]] = []
-        composite_record = {}
+        composite_record: Dict[str, Any] = {}
         try:
             try:
-                add_timeline_event(timeline, "preview_pause_requested")
-                with self._pause_preview_for_unwrap():
-                    add_timeline_event(timeline, "preview_paused")
-                    unwrap_started = add_timeline_event(timeline, "unwrap_started")
-                    unwrap_started_perf = time.perf_counter()
-                    if self.unwrap_bridge is None:
-                        raise RuntimeError(self.unwrap_bridge_error or "钢管展开模块不可用")
-                    bridge_result = self.unwrap_bridge.process_packets(frames, output_size=output_size)
-                    if not bridge_result.ok or bridge_result.image is None:
-                        raise RuntimeError("%s: %s" % (bridge_result.status, bridge_result.message))
-                    unwrap_completed = add_timeline_event(timeline, "unwrap_completed")
-                    timeline["durations_ms"]["unwrap_algorithm"] = round((time.perf_counter() - unwrap_started_perf) * 1000.0, 2)
-                unwrapped_height, unwrapped_width = bridge_result.image.shape
-                unwrapped_path = folder / "unwrapped.png"
-                view = memoryview(bridge_result.image)
-                png = encode_mono8_png(unwrapped_width, unwrapped_height,
-                                       view.cast("B") if view.c_contiguous else view.tobytes())
+                bridge_result = None
+                with self._unwrap_lock:
+                    add_timeline_event(timeline, "preview_pause_requested")
+                    with self._pause_preview_for_unwrap():
+                        add_timeline_event(timeline, "preview_paused")
+                        unwrap_started = add_timeline_event(timeline, "unwrap_started")
+                        unwrap_started_perf = time.perf_counter()
+                        if self.unwrap_bridge is None:
+                            raise RuntimeError(self.unwrap_bridge_error or "钢管展开模块不可用")
+                        bridge_result = self.unwrap_bridge.process_packets(frames, output_size=output_size)
+                        if not bridge_result.ok or bridge_result.image is None:
+                            raise RuntimeError("%s: %s" % (bridge_result.status, bridge_result.message))
+                        unwrap_completed = add_timeline_event(timeline, "unwrap_completed")
+                        timeline["durations_ms"]["unwrap_algorithm"] = round((time.perf_counter() - unwrap_started_perf) * 1000.0, 2)
+                    unwrapped_height, unwrapped_width = bridge_result.image.shape
+                    unwrapped_path = folder / "unwrapped.png"
+                    view = memoryview(bridge_result.image)
+                    png = encode_mono8_png(unwrapped_width, unwrapped_height,
+                                           view.cast("B") if view.c_contiguous else view.tobytes())
+                    seam = getattr(bridge_result, "panorama_seam", None)
+                    phase_calibration_id = getattr(bridge_result, "phase_calibration_id", None)
+                    bridge_status = bridge_result.status
+                    bridge_message = bridge_result.message
+                    bridge_elapsed_ms = bridge_result.elapsed_ms
+                    bridge_hole_count = bridge_result.hole_count
+                    bridge_bounds = bridge_result.bounds
+                    bridge_input_shapes = bridge_result.input_shapes
+                    view.release()
+                    bridge_result = None
                 unwrapped_ready = add_timeline_event(timeline, "result_published")
                 timeline["durations_ms"]["result_ready_from_start"] = round(
                     (unwrapped_ready - float(timeline["acquisition_started_at"])) * 1000.0,
@@ -1392,22 +1461,21 @@ class HikRobotService:
                 if timeline.get("last_frame_epoch") is not None:
                     timeline["durations_ms"]["result_ready_after_last_frame"] = round(
                         (unwrapped_ready - timeline["last_frame_epoch"]) * 1000.0, 2)
-                seam = getattr(bridge_result, "panorama_seam", None)
                 composite_record = {
                     "file": "",
                     "panorama_seam": asdict(seam) if seam is not None else None,
-                    "phase_calibration_id": getattr(bridge_result, "phase_calibration_id", None),
+                    "phase_calibration_id": phase_calibration_id,
                     "width": unwrapped_width,
                     "height": unwrapped_height,
                     "angle_order": [0, 90, 180, 270],
                     "algorithm": "tube_unwrap",
                     "algorithm_version": "0.1.2",
-                    "status": bridge_result.status,
-                    "message": bridge_result.message,
-                    "elapsed_ms": round(bridge_result.elapsed_ms, 2),
-                    "hole_candidate_count": bridge_result.hole_count,
-                    "camera_bounds": bridge_result.bounds,
-                    "input_shapes": bridge_result.input_shapes,
+                    "status": bridge_status,
+                    "message": bridge_message,
+                    "elapsed_ms": round(bridge_elapsed_ms, 2),
+                    "hole_candidate_count": bridge_hole_count,
+                    "camera_bounds": bridge_bounds,
+                    "input_shapes": bridge_input_shapes,
                 }
                 self._notify_inspection(png if complete else None, dict(
                     composite_record, pipe_id=pipe_id, last_frame_epoch=timeline.get("last_frame_epoch"),
@@ -1442,18 +1510,27 @@ class HikRobotService:
                 with self.lock:
                     if self.latest_unwrapped_path == unwrapped_path:
                         self.latest_unwrapped_info["archive_status"] = composite_record["archive_status"]
+                    history_item["展开状态"] = "成功"
+                    history_item["保存状态"] = "raw_saving"
+                    history_item["归档失败"] = composite_record.get("archive_status") == "failed"
+                    history_item["图像数量"] = 1 if composite_record.get("file") else 0
+                    history_item["触发到展开图可见_ms"] = round(float(timeline["durations_ms"].get("result_ready_from_start", 0.0)), 2)
                 self._log(
                     "INFO",
                     "四视角展开完成: %s，%d × %d，算法 %.0f ms，触发至出图 %.1f ms @ %s" % (
-                        pipe_id, unwrapped_width, unwrapped_height, bridge_result.elapsed_ms,
+                        pipe_id, unwrapped_width, unwrapped_height, bridge_elapsed_ms,
                         timeline["durations_ms"]["result_ready_from_start"],
                         format_timeline_timestamp(unwrapped_ready),
                     ),
                 )
-                self._log("INFO", "展开结果已可查看，四张原图转入后台并行保存")
+                self._log("INFO", "展开结果已可查看，四张原图转入后台保存")
             except Exception as composite_error:
                 self.last_error = str(composite_error)
                 add_timeline_event(timeline, "unwrap_failed")
+                with self.lock:
+                    history_item["展开状态"] = "失败"
+                    history_item["保存状态"] = "raw_saving"
+                    history_item["图像数量"] = 0
                 self._log("ERROR", "展开图生成失败: %s" % composite_error)
                 self._notify_inspection(None, {"pipe_id": pipe_id, "failure_reason":
                                                f"展开图生成失败，{composite_error}"}, folder)
@@ -1472,7 +1549,11 @@ class HikRobotService:
                 target_path = folder / file_name
                 started_epoch = time.time()
                 started_perf = time.perf_counter()
-                write_mono8_png(target_path, packet.width, packet.height, packet.data)
+                try:
+                    write_mono8_png(target_path, packet.width, packet.height, packet.data)
+                finally:
+                    if _owns_frames:
+                        frames.pop(slot, None)
                 ended_epoch = time.time()
                 return slot, {
                     "file": file_name,
@@ -1482,16 +1563,31 @@ class HikRobotService:
                     "bytes": target_path.stat().st_size if target_path.exists() else 0,
                 }
 
-            if frames:
-                with ThreadPoolExecutor(max_workers=min(4, len(frames)), thread_name_prefix="hik-raw-save") as raw_executor:
-                    futures = {raw_executor.submit(write_raw_image, slot): slot for slot in sorted(frames)}
-                    for future in as_completed(futures):
-                        slot = futures[future]
-                        try:
-                            result_slot, result_info = future.result()
-                            raw_results[result_slot] = result_info
-                        except Exception as exc:
-                            raw_errors.append("%s: %s" % (CAMERA_NAMES[slot], exc))
+            if frame_slots:
+                with self._raw_archive_lock:
+                    try:
+                        futures = {self.raw_save_executor.submit(write_raw_image, slot): slot for slot in frame_slots}
+                    except RuntimeError:
+                        futures = None
+                    if futures is not None:
+                        for future in as_completed(futures):
+                            slot = futures[future]
+                            try:
+                                result_slot, result_info = future.result()
+                                raw_results[result_slot] = result_info
+                                with self.lock:
+                                    history_item["图像数量"] = len(raw_results) + int(bool(composite_record.get("file")))
+                            except Exception as exc:
+                                raw_errors.append("%s: %s" % (CAMERA_NAMES[slot], exc))
+                    else:
+                        for slot in frame_slots:
+                            try:
+                                result_slot, result_info = write_raw_image(slot)
+                                raw_results[result_slot] = result_info
+                                with self.lock:
+                                    history_item["图像数量"] = len(raw_results) + int(bool(composite_record.get("file")))
+                            except Exception as exc:
+                                raw_errors.append("%s: %s" % (CAMERA_NAMES[slot], exc))
             if raw_errors:
                 message = "原图并行保存失败: %s" % "; ".join(raw_errors)
                 with self.lock:
@@ -1499,8 +1595,8 @@ class HikRobotService:
                         self.latest_unwrapped_info["raw_archive_error"] = message
                 raise RuntimeError(message)
 
-            for slot in sorted(frames):
-                packet = frames[slot]
+            for slot in frame_slots:
+                meta = frame_meta[slot]
                 runtime = self.cameras[slot]
                 write_info = raw_results.get(slot, {})
                 records.append({
@@ -1508,10 +1604,10 @@ class HikRobotService:
                     "camera": CAMERA_NAMES[slot],
                     "serial": runtime.serial,
                     "ip": runtime.ip,
-                    "width": packet.width,
-                    "height": packet.height,
-                    "frame_number": packet.frame_number,
-                    "captured_at": datetime.fromtimestamp(packet.captured_at).isoformat(timespec="milliseconds"),
+                    "width": meta["width"],
+                    "height": meta["height"],
+                    "frame_number": meta["frame_number"],
+                    "captured_at": datetime.fromtimestamp(meta["captured_at"]).isoformat(timespec="milliseconds"),
                     "file": write_info.get("file", "%s.png" % CAMERA_NAMES[slot]),
                     "write_started_at": write_info.get("started_at", ""),
                     "write_completed_at": write_info.get("completed_at", ""),
@@ -1523,7 +1619,7 @@ class HikRobotService:
             timeline["camera_write_timestamps"] = raw_results
             timeline["camera_write_durations_ms"] = {
                 CAMERA_NAMES[slot]: raw_results.get(slot, {}).get("duration_ms", 0.0)
-                for slot in sorted(frames)
+                for slot in frame_slots
             }
             timeline["raw_images_parallel"] = True
             with self.lock:
@@ -1537,7 +1633,7 @@ class HikRobotService:
             manifest = {
                 "pipe_id": pipe_id,
                 "complete": complete,
-                "camera_count": len(frames),
+                "camera_count": len(frame_slots),
                 "captured_at": moment.isoformat(timespec="milliseconds"),
                 "model": CAMERA_MODEL,
                 "parameters": {
@@ -1623,41 +1719,32 @@ class HikRobotService:
                 ),
             )
             self._log("INFO", "阶段时间戳已写入: %s" % (folder / "capture.json"))
-            saved_images = len(frames) + int(bool(composite_record.get("file")))
+            saved_images = len(frame_slots) + int(bool(composite_record.get("file")))
             actual_image_count = len(list(folder.glob("*.png")))
             with self.lock:
                 if self.save_pipe_id == pipe_id:
                     self.save_phase = "completed"
-                self.capture_sequence += 1
                 self.last_pipe_id = pipe_id
                 self.saved_count += saved_images
                 if complete:
                     self.pipe_count += 1
                 else:
                     self.incomplete_count += 1
-                    missing = [CAMERA_NAMES[i] for i in range(4) if i not in frames]
+                    missing = [CAMERA_NAMES[i] for i in range(4) if i not in frame_meta]
                     self._log("WARN", "不完整批次 %s，缺少 %s" % (pipe_id, ", ".join(missing)))
-                history_item = {
-                    "序号": self.capture_sequence,
-                    "文件夹": folder.name,
-                    "文件夹路径": str(folder),
+                history_item.update({
                     "图像数量": actual_image_count,
-                    "预期图像数量": 5,
-                    "采集状态": "完整" if complete else "不完整",
                     "归档失败": composite_record.get("archive_status") == "failed",
                     "展开状态": "成功" if composite_record.get("status") == "ok" else "失败",
-                    "采集时间": moment.isoformat(timespec="milliseconds"),
+                    "保存状态": "completed",
                     "完成时间": format_timeline_timestamp(pipeline_completed),
                     "触发到展开图可见_ms": round(float(timeline["durations_ms"].get("result_ready_from_start", 0.0)), 2),
                     "全部处理总耗时_ms": round(float(timeline["durations_ms"].get("pipeline_total", 0.0)), 2),
-                }
-                self.capture_history.append(history_item)
-                if len(self.capture_history) > 200:
-                    self.capture_history = self.capture_history[-200:]
+                })
                 self._log(
                     "INFO",
                     "采集记录已登记: 序号=%d 文件夹=%s 图像=%d/%d 状态=%s" % (
-                        self.capture_sequence,
+                        history_item["序号"],
                         folder.name,
                         actual_image_count,
                         5,
@@ -1669,6 +1756,9 @@ class HikRobotService:
             with self.lock:
                 if self.save_pipe_id == pipe_id:
                     self.save_phase = "failed"
+                history_item["归档失败"] = True
+                history_item["保存状态"] = "failed"
+                history_item["完成时间"] = format_timeline_timestamp(time.time())
             self._log("ERROR", "保存钢管图像失败: %s" % exc)
     def get_gencim_xml(self, slot: int) -> str:
         if slot < 0 or slot >= 4:
@@ -1756,7 +1846,7 @@ class HikRobotService:
                 ) if self.latest_unwrapped_info else None,
                 "save_pipe_id": self.save_pipe_id,
                 "save_phase": self.save_phase,
-                "capture_history": list(self.capture_history[-200:]),
+                "capture_history": [dict(item) for item in self.capture_history[-200:]],
                 "unwrap_module_error": self.unwrap_bridge_error,
                 "unwrap_size": self.output_sizes.controls(self.unwrap_size),
                 "config": dict(self.camera_configs[0], output_dir=self.config.get("output_dir", "captures"), folder_prefix=self.config.get("folder_prefix", "pipe"), target_brightness=self.config.get("target_brightness", 82), stream_align_ms=self.config.get("stream_align_ms", 1000)),
@@ -1784,4 +1874,5 @@ class HikRobotService:
                 except Exception:
                     pass
             self._shutdown_executor(self.executor)
+            self._shutdown_executor(self.raw_save_executor)
             self._shutdown_executor(self.preview_executor)

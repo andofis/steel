@@ -3,7 +3,27 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from pipe_inspection import PipeInspection
+from pipe_inspection import PipeInspection, PipelineCoordinator
+
+
+class FakeCameraService:
+    def __init__(self, mode="idle", start_error=None):
+        self.mode = mode
+        self.start_error = start_error
+        self.start_calls = 0
+        self.stop_calls = 0
+
+    def start_acquisition(self):
+        self.start_calls += 1
+        if self.start_error is not None:
+            raise self.start_error
+        self.mode = "acquisition"
+        return {"mode": self.mode}
+
+    def stop_acquisition(self):
+        self.stop_calls += 1
+        self.mode = "idle"
+        return {"mode": self.mode}
 
 
 class PipeInspectionTest(unittest.TestCase):
@@ -82,3 +102,80 @@ class PipeInspectionTest(unittest.TestCase):
             self.assertEqual(controller.wait_result("old")["status"], "template")
             self.assertEqual(failed_capture["status"], "error")
             self.assertEqual(failed_capture["reason"], "原图不完整")
+
+    def test_template_view_and_delete_manage_index_and_image_files(self):
+        hole = {"center": [15, 25], "contours": [[[14, 24], [16, 24], [16, 26]]],
+                "area": 2, "score": 0.92}
+        detection = {"width": 100, "height": 500, "backend": "cpu", "holes": [hole], "elapsed_ms": 4}
+        with tempfile.TemporaryDirectory() as temp:
+            index = Path(temp) / "templates.json"
+            with PipeInspection(index) as controller:
+                with patch("pipe_inspection.segment_panorama", return_value=detection):
+                    s1 = controller.record_template("模板A", b"png-a", {"width": 100, "height": 500, "pipe_id": "pipe-a"})
+                    id_a = s1["active_template"]
+                    s2 = controller.record_template("模板B", b"png-b", {"width": 100, "height": 500, "pipe_id": "pipe-b"})
+                    id_b = s2["active_template"]
+
+                detail = controller.get_template(id_a)
+                self.assertEqual(detail["name"], "模板A")
+                self.assertEqual(detail["hole_count"], 1)
+                self.assertTrue(detail["surface_image"])
+                self.assertEqual(detail["holes"][0]["index"], 1)
+                png_bytes, meta = controller.get_template_image(id_a)
+                self.assertEqual(png_bytes, b"png-a")
+                self.assertEqual(meta["width"], 100)
+
+                controller.set_enabled(True)
+                with self.assertRaisesRegex(RuntimeError, "停止流水线"):
+                    controller.delete_template(id_b)
+                controller.set_enabled(False)
+
+                img_b = index.with_name("templates_images") / f"{id_b}.png"
+                self.assertTrue(img_b.is_file())
+                after = controller.delete_template(id_b)
+                self.assertFalse(img_b.exists())
+                self.assertEqual(after["active_template"], id_a)
+                self.assertEqual([t["id"] for t in after["templates"]], [id_a])
+                with self.assertRaises(ValueError):
+                    controller.get_template(id_b)
+
+                empty = controller.delete_template(id_a)
+                self.assertEqual(empty["active_template"], "")
+                self.assertEqual(empty["templates"], [])
+
+    def test_pipeline_coordinator_starts_and_stops_acquisition_independently(self):
+        hole = {"center": [15, 25], "contours": [[[14, 24], [16, 24], [16, 26]]],
+                "area": 2, "score": 0.92}
+        detection = {"width": 100, "height": 500, "backend": "cpu", "holes": [hole], "elapsed_ms": 4}
+        with tempfile.TemporaryDirectory() as temp, PipeInspection(Path(temp) / "index.json") as controller:
+            with patch("pipe_inspection.segment_panorama", return_value=detection):
+                controller.record_template("模板1", b"png", {"width": 100, "height": 500, "pipe_id": "pipe-1"})
+
+            # Auto-starts acquisition from idle, and stops it when disabling.
+            service = FakeCameraService(mode="idle")
+            coord = PipelineCoordinator(controller, service)
+            state = coord.set_enabled(True)
+            self.assertTrue(state["enabled"])
+            self.assertEqual(service.mode, "acquisition")
+            self.assertEqual(service.start_calls, 1)
+
+            state = coord.set_enabled(False)
+            self.assertFalse(state["enabled"])
+            self.assertEqual(service.mode, "idle")
+            self.assertEqual(service.stop_calls, 1)
+
+            # Rolls back inspection state if camera acquisition fails to start.
+            failing_service = FakeCameraService(mode="idle", start_error=RuntimeError("缺少 cam_90"))
+            failing_coord = PipelineCoordinator(controller, failing_service)
+            with self.assertRaisesRegex(RuntimeError, "缺少 cam_90"):
+                failing_coord.set_enabled(True)
+            self.assertFalse(controller.state()["enabled"])
+
+            # Respects already-running external acquisition and does not stop it on disable.
+            external_service = FakeCameraService(mode="acquisition")
+            external_coord = PipelineCoordinator(controller, external_service)
+            external_coord.set_enabled(True)
+            self.assertEqual(external_service.start_calls, 0)
+            external_coord.set_enabled(False)
+            self.assertEqual(external_service.stop_calls, 0)
+            self.assertEqual(external_service.mode, "acquisition")

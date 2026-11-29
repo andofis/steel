@@ -90,14 +90,30 @@ def mono8_to_preview_bmp(width: int, height: int, pixels: bytes, max_width: int 
     scale = min(1.0, float(max_width) / float(width))
     out_width = max(1, int(width * scale))
     out_height = max(1, int(height * scale))
-    # itemgetter gathers a whole scan line in C rather than looping through RGB pixels in Python.
-    gather = itemgetter(*(x * width // out_width for x in range(out_width))) if 1 < out_width < width else None
-
     row_stride = ((out_width * 3 + 3) // 4) * 4
     image_size = row_stride * out_height
     file_size = 54 + image_size
     header = struct.pack("<2sIHHI", b"BM", file_size, 0, 0, 54)
     info = struct.pack("<IiiHHIIiiII", 40, out_width, out_height, 1, 24, 0, image_size, 2835, 2835, 0, 0)
+
+    try:
+        import numpy as np
+    except ImportError:
+        pass
+    else:
+        src = np.frombuffer(pixels, dtype=np.uint8, count=expected).reshape(height, width)
+        ys = (np.arange(out_height - 1, -1, -1, dtype=np.intp) * height) // out_height
+        xs = (np.arange(out_width, dtype=np.intp) * width) // out_width
+        sampled = src[np.ix_(ys, xs)]
+        body_arr = np.zeros((out_height, row_stride), dtype=np.uint8)
+        end = 3 * out_width
+        body_arr[:, 0:end:3] = sampled
+        body_arr[:, 1:end:3] = sampled
+        body_arr[:, 2:end:3] = sampled
+        return header + info + body_arr.tobytes()
+
+    # itemgetter gathers a whole scan line in C rather than looping through RGB pixels in Python.
+    gather = itemgetter(*(x * width // out_width for x in range(out_width))) if 1 < out_width < width else None
     body = bytearray(image_size)
 
     for out_y in range(out_height):

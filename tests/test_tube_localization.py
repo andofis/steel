@@ -79,6 +79,80 @@ class TubeLocalizationTest(unittest.TestCase):
         self.assertAlmostEqual(result.bounds[0][0], 783, delta=3)
         self.assertAlmostEqual(result.bounds[0][1], 1351, delta=3)
 
+    def test_rejects_interior_stripe_when_true_edge_exceeds_nominal_search_window(self):
+        # Reproduces Bug 3A: tube right edge (1313) lies outside cam_1's nominal window
+        # (1170 + 100 = 1270), while an interior specular/weld stripe sits inside [1070, 1270].
+        frame = self.frames[1]
+        frame.fill(90)
+        frame[210:1700, 751:1313] = 135
+        frame[210:1700, 1175:1220] = 185
+        frame[210:1700, 1220:1245] = 115
+
+        result = self.unwrap()
+
+        self.assertTrue(result.ok, result.message)
+        self.assertAlmostEqual(result.bounds[1][0], 751, delta=5)
+        self.assertAlmostEqual(result.bounds[1][1], 1313, delta=5)
+
+    def test_vertical_bounds_ignore_thin_dark_interior_band_near_top_end(self):
+        # Reproduces pipe_20261128_182518_512 cam_270: a thin dark ring/hole inside the
+        # [3%, 25%] search band has a sharper 21-row recovery slope than the slightly
+        # curved true tube end, fooling an unsigned diff(smooth) peak finder.
+        frame = self.frames[3]
+        frame.fill(105)
+        for col in range(555, 953):
+            # Mild ~24-row perspective end curvature spreads the 1-D row average edge.
+            offset = round(24 * ((col - 754) / 199.0) ** 2)
+            frame[210 + offset:1700, col] = 140
+        # Thin dark circumferential marker band + hole inside the top 25% of the frame.
+        frame[415:433, 555:953] = 20
+
+        result = self.unwrap()
+
+        self.assertTrue(result.ok, result.message)
+        self.assertAlmostEqual(result.bounds[3][2], 218, delta=25)
+        self.assertAlmostEqual(result.bounds[3][3], 1700, delta=15)
+
+    def test_reconciles_single_camera_vertical_bound_outlier_using_peer_span(self):
+        # Even when a wide dark band inside [3%, 25%] overwhelms one camera's standalone
+        # top-step search, the other three views' consensus tube length rescues it.
+        frame = self.frames[3]
+        frame.fill(105)
+        frame[210:1700, 555:953] = 135
+        frame[340:420, 555:953] = 5  # Wide 80-row dark band -> huge step up at y=420
+
+        result = self.unwrap()
+
+        self.assertTrue(result.ok, result.message)
+        self.assertAlmostEqual(result.bounds[3][2], 210, delta=15)
+        self.assertAlmostEqual(result.bounds[3][3], 1700, delta=15)
+
+    def test_preserves_vertical_bounds_when_frame_drops_change_camera_height(self):
+        # Reproduces pipe_20261128_183948_094 (cam_90 shorter due to dropped frames)
+        # and pipe_20261128_183759_594 (cam_180 taller while peers dropped frames).
+        cases = (
+            ("one_camera_shorter", (2560, 2048, 2560, 2560), (220, 220, 220, 220), (2060, 1548, 2060, 2060)),
+            ("one_camera_taller", (2048, 2048, 2560, 2048), (220, 220, 220, 220), (1548, 1548, 2060, 1548)),
+        )
+        for label, heights, tops, bottoms in cases:
+            with self.subTest(case=label):
+                self.frames = []
+                for height, top, bottom, (left, right) in zip(heights, tops, bottoms, self.edges):
+                    bg = np.linspace(38, 44, height, dtype=np.float32)[:, None]
+                    frame = np.broadcast_to(np.rint(bg).astype(np.uint8), (height, 1792)).copy()
+                    frame[top:bottom, left:right] = 135
+                    # Mild interior mark inside the tube so a wrong reconciliation search
+                    # finds a non-zero step if it ignores height mismatch or step strength.
+                    frame[bottom - 260:bottom - 220, left:right] = 120
+                    self.frames.append(frame)
+
+                result = self.unwrap()
+
+                self.assertTrue(result.ok, result.message)
+                for slot, (expected_top, expected_bottom) in enumerate(zip(tops, bottoms)):
+                    self.assertAlmostEqual(result.bounds[slot][2], expected_top, delta=15)
+                    self.assertAlmostEqual(result.bounds[slot][3], expected_bottom, delta=15)
+
     def test_unwraps_a_low_contrast_tube_within_or_outside_calibrated_windows(self):
         frame = self.frames[0]
         for left, right in ((507, 997), (613, 1010)):

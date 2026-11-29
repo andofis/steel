@@ -21,6 +21,7 @@ class PreviewPauseTest(unittest.TestCase):
             self.service = HikRobotService()
         self.service._log = Mock()
         self.addCleanup(self.service.executor.shutdown, wait=True)
+        self.addCleanup(self.service.raw_save_executor.shutdown, wait=True)
         self.addCleanup(lambda: self.service.preview_executor.shutdown(wait=True, cancel_futures=True))
         self.service.mode = "acquisition"
         self.service.capture_session = {"collect_after": 0, "frames": {i: [] for i in range(4)}}

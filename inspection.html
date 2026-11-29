@@ -22,31 +22,97 @@
     <main class="inspection-workspace">
       <section class="inspection-viewer" aria-labelledby="inspectionViewerTitle">
         <header class="inspection-viewer-header">
-          <div>
+          <div class="inspection-viewer-title">
             <h2 id="inspectionViewerTitle">钢管展开图</h2>
             <p id="pipeImageMeta"></p>
           </div>
-          <div class="inspection-zoom" role="group" aria-label="展开图缩放">
-            <button type="button" data-zoom="fit" disabled>整管</button>
-            <button type="button" data-zoom="actual" disabled>原像素</button>
-            <button type="button" data-zoom="out" aria-label="缩小" disabled>−</button>
-            <button type="button" data-zoom="in" aria-label="放大" disabled>＋</button>
+          <div class="inspection-viewer-controls">
+            <div class="inspection-mode-tabs" role="tablist" aria-label="视图模式">
+              <button type="button" role="tab" data-view-mode="current" aria-selected="true" class="active">本次检测</button>
+              <button type="button" role="tab" data-view-mode="template" aria-selected="false" disabled>模板视图</button>
+              <button type="button" role="tab" data-view-mode="compare" aria-selected="false" disabled>模板对比</button>
+            </div>
+            <div class="inspection-zoom" role="group" aria-label="展开图缩放">
+              <button type="button" data-zoom="fit" disabled>整管</button>
+              <button type="button" data-zoom="actual" disabled>原像素</button>
+              <button type="button" data-zoom="out" aria-label="缩小" disabled>−</button>
+              <button type="button" data-zoom="in" aria-label="放大" disabled>＋</button>
+            </div>
           </div>
         </header>
-        <div class="inspection-scroll" id="pipeImageScroll" tabindex="0" aria-label="展开图滚动区域">
-          <div class="unwrapped-image-stack" id="pipeImageStack">
-            <img id="unwrappedImage" alt="当前钢管展开图" hidden>
-            <canvas id="pipeInspectionOverlay" aria-hidden="true" hidden></canvas>
+
+        <div class="inspection-stage" id="pipeViewerStage" data-mode="current">
+          <!-- Template pane (shown in template & compare modes) -->
+          <div class="inspection-pane" id="templatePane" hidden>
+            <div class="inspection-pane-bar">
+              <div class="inspection-pane-heading">
+                <strong id="templatePaneTitle">模板分割</strong>
+                <span id="templatePaneMeta"></span>
+              </div>
+              <label class="inspection-inline-toggle" id="templateFlipWrap" hidden>
+                <input type="checkbox" id="templateFollowFlip" checked>
+                <span>跟随本次掉头方向</span>
+              </label>
+            </div>
+            <div class="inspection-scroll" id="templateImageScroll" tabindex="0" aria-label="模板展开图滚动区域">
+              <div class="unwrapped-image-stack" id="templateImageStack">
+                <img id="templateImage" alt="模板钢管展开图" hidden>
+                <canvas id="templateOverlay" aria-hidden="true" hidden></canvas>
+              </div>
+              <div class="inspection-placeholder" id="templateImagePlaceholder">
+                <strong>未选择模板</strong>
+                <p>请先录入或在右侧选择一个检测模板。</p>
+              </div>
+            </div>
           </div>
-          <div class="inspection-placeholder" id="pipeImagePlaceholder">
-            <strong>暂无展开图</strong>
-            <p>在采集控制台完成一根钢管的采集，这里会自动更新。</p>
+
+          <!-- Current pipe pane (shown in current & compare modes) -->
+          <div class="inspection-pane" id="currentPane">
+            <div class="inspection-pane-bar" id="currentPaneBar" hidden>
+              <div class="inspection-pane-heading">
+                <strong id="currentPaneTitle">本次分割</strong>
+                <span id="currentPaneMeta"></span>
+              </div>
+              <label class="inspection-inline-toggle" id="compareRefWrap">
+                <input type="checkbox" id="showRefOverlay" checked>
+                <span>叠加模板参考轮廓</span>
+              </label>
+            </div>
+            <div class="inspection-scroll" id="pipeImageScroll" tabindex="0" aria-label="展开图滚动区域">
+              <div class="unwrapped-image-stack" id="pipeImageStack">
+                <img id="unwrappedImage" alt="当前钢管展开图" hidden>
+                <canvas id="pipeInspectionOverlay" aria-hidden="true" hidden></canvas>
+              </div>
+              <div class="inspection-placeholder" id="pipeImagePlaceholder">
+                <strong>暂无展开图</strong>
+                <p>点击“开启流水线检测”将自动启动四路触发采集并更新展开图，也可在采集控制台采图。</p>
+              </div>
+            </div>
           </div>
         </div>
+
+        <details class="inspection-compare-drawer" id="pipeCompareDrawer" hidden open>
+          <summary>
+            <span id="pipeCompareDrawerTitle">孔洞对比明细</span>
+            <span id="pipeCompareDrawerSummary" class="compare-drawer-summary"></span>
+          </summary>
+          <div class="inspection-compare-table-wrap">
+            <table class="inspection-compare-table">
+              <thead id="pipeCompareHead"></thead>
+              <tbody id="pipeCompareBody"></tbody>
+            </table>
+          </div>
+        </details>
+
         <div class="inspection-legend" aria-label="掩膜图例">
           <span class="legend-ok">合格孔</span>
           <span class="legend-defect">异常孔</span>
           <span class="legend-missing">漏孔位置</span>
+          <span class="legend-template">模板参考轮廓</span>
+          <label class="inspection-legend-toggle" id="currentRefToggleWrap" hidden>
+            <input type="checkbox" id="showCurrentRefOverlay">
+            <span>叠加模板轮廓</span>
+          </label>
         </div>
       </section>
 
@@ -65,6 +131,18 @@
             <select id="pipeTemplateSelect" disabled>
               <option value="">请选择模板</option>
             </select>
+            <div class="template-actions">
+              <button id="pipeViewTemplate" type="button" disabled>查看模板</button>
+              <button id="pipeCompareTemplate" type="button" disabled>对比本次</button>
+              <button id="pipeDeleteTemplate" class="danger-button" type="button" disabled>删除模板</button>
+            </div>
+            <div id="pipeDeleteConfirm" class="inspection-delete-confirm" hidden>
+              <p id="pipeDeleteConfirmText"></p>
+              <div>
+                <button id="pipeConfirmDeleteBtn" class="danger-button" type="button">确认删除</button>
+                <button id="pipeCancelDeleteBtn" type="button">取消</button>
+              </div>
+            </div>
             <button id="pipeRecordTemplate" type="button" disabled>录入当前样管</button>
             <form id="pipeTemplateForm" class="inspection-enroll" hidden>
               <label for="pipeTemplateName">合格样管模板名</label>
@@ -81,6 +159,7 @@
               <option value="tensorrt">GPU · TensorRT FP16</option>
             </select>
             <button class="inspection-toggle" id="pipeInspectionToggle" type="button" aria-pressed="false" disabled>开启流水线检测</button>
+            <p class="inspection-hint">开启后将自动连接相机并启动触发采集，无需先在外部采集控制台开启。</p>
           </div>
           <details class="inspection-limits">
             <summary>对齐限位与孔洞公差</summary>

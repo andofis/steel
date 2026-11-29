@@ -344,10 +344,27 @@ def _recenter_from_ends(image: np.ndarray, calibration: CameraCalibration) -> Ca
     return replace(calibration, left=float(left), right=float(right), search_x=span)
 
 
+def _covers_end_footprint(body: BodyGeometry, ends: CameraCalibration, search_y: int) -> bool:
+    """Reject fits locked onto an interior stripe when both ends confirm a wider body."""
+    tol = max(14.0, 0.04 * (ends.right - ends.left))
+    inset = search_y + 30
+    top = int(np.clip(round(body.top) + inset, 0, len(body.left) - 1))
+    bottom = int(np.clip(round(body.bottom) - inset, 0, len(body.left) - 1))
+    return (max(float(body.left[top]), float(body.left[bottom])) <= ends.left + tol
+            and min(float(body.right[top]), float(body.right[bottom])) >= ends.right - tol)
+
+
 def locate_body_with_fallback(
     image: np.ndarray, calibration: CameraCalibration,
 ) -> tuple[BodyGeometry, CameraCalibration]:
     """Locate the tube and use both ends to resolve ambiguous side searches."""
+    ends: CameraCalibration | None = None
+    ends_error: str | None = None
+    try:
+        ends = _recenter_from_ends(image, calibration)
+    except ValueError as error:
+        ends_error = str(error)
+
     errors = []
     for edge_gain in (1.0, 2.0):
         for recenter in (False, True):
@@ -358,18 +375,20 @@ def locate_body_with_fallback(
                     # A strong stripe can yield two internal edges. A large width change
                     # requires independent support from the tube ends.
                     raise ValueError("Recentered tube width needs support from both ends")
-                return locate_body(image, adjusted, edge_gain=edge_gain), adjusted
+                body = locate_body(image, adjusted, edge_gain=edge_gain)
+                if ends is not None and not _covers_end_footprint(body, ends, adjusted.search_y):
+                    raise ValueError("Located side edges do not cover the tube end footprint")
+                return body, adjusted
             except ValueError as error:
                 errors.append(str(error))
-    try:
-        adjusted = _recenter_from_ends(image, calibration)
-    except ValueError as error:
-        errors.append(str(error))
+    if ends is None:
+        if ends_error is not None:
+            errors.append(ends_error)
     else:
         # The ends establish the footprint before the fitter tries weaker side gradients.
-        for edge_gain in (2.0, 4.0):
+        for edge_gain in (1.0, 2.0, 4.0):
             try:
-                return locate_body(image, adjusted, edge_gain=edge_gain), adjusted
+                return locate_body(image, ends, edge_gain=edge_gain), ends
             except ValueError as error:
                 errors.append(str(error))
     raise ValueError(f"{errors[0]}; automatic side search failed: {errors[-1]}")

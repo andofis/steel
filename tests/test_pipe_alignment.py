@@ -112,6 +112,12 @@ class InspectPipeTest(unittest.TestCase):
         self.assertAlmostEqual(result['alignment']['axial_pct'], 3)
         self.assertEqual(result['alignment']['inliers'], 8)
         self.assertEqual(Counter(f['kind'] for f in result['findings']), {'ok': 8})
+        for finding in result['findings']:
+            self.assertIn('reference_contours', finding)
+            self.assertIn('reference_center', finding)
+            self.assertIn('template_index', finding)
+            self.assertGreater(finding['shape_iou'], 0.95)
+            self.assertAlmostEqual(finding['area_diff_pct'], 0.0, places=1)
         seam = min(result['findings'], key=lambda finding: finding['center'][0])
         self.assertAlmostEqual(seam['center'][0], 2)
         self.assertAlmostEqual(seam['center'][1], 1320)

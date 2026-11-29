@@ -324,29 +324,40 @@ def _compare(template, sample, pose, alignment, errors, limits, reliable,
         for coordinates in [center, *ref_contours]:
             coordinates[..., 1] = np.clip(coordinates[..., 1], 0, np.nextafter(axial_span, 0))
         if index not in pairs:
-            findings.append(_finding('missing', center, ref_contours, width))
+            finding = _finding('missing', center, ref_contours, width)
+            finding['template_index'] = index + 1
+            finding['reference_area'] = round(float(ref.area / area_scale), 1)
+            findings.append(finding)
             continue
 
         actual_index = pairs[index]
         actual = sample.holes[actual_index]
+        iou = _shape_iou(ref_local, _local_contours(actual, sample),
+                         template.grid, sample.grid, pose.sign)
         kind = 'ok'
         if shifted[index, actual_index]:
             kind = 'shifted'
         elif abs(actual.area * area_scale - ref.area) > ref.area * (limits['size_pct'] / 100 + _EPS):
             kind = 'size'
         elif limits['shape_iou'] > 0:
-            iou = _shape_iou(ref_local, _local_contours(actual, sample),
-                             template.grid, sample.grid, pose.sign)
             if iou is None:
                 skipped_shapes += 1
             elif iou + _EPS < limits['shape_iou']:
                 kind = 'shape'
+        if kind != 'ok' and not reliable[actual_index]:
+            return _result('review', '疑似异常孔洞的置信度不足，需复核。', alignment)
         finding = _finding(kind, actual.center, actual.contours, width)
-        if kind != 'ok':
-            if not reliable[actual_index]:
-                return _result('review', '疑似异常孔洞的置信度不足，需复核。', alignment)
-            finding['reference_center'] = _wrap_display(center, width)
-            finding['reference_contours'] = [_wrap_display(contour, width) for contour in ref_contours]
+        finding['template_index'] = index + 1
+        finding['reference_center'] = _wrap_display(center, width)
+        finding['reference_contours'] = [_wrap_display(contour, width) for contour in ref_contours]
+        finding['area'] = round(float(actual.area), 1)
+        finding['reference_area'] = round(float(ref.area / area_scale), 1)
+        finding['area_diff_pct'] = round(float((actual.area * area_scale - ref.area) / ref.area * 100), 1)
+        finding['shape_iou'] = None if iou is None else round(float(iou), 4)
+        finding['position_diff_pct'] = round(
+            float(np.hypot(errors[index, actual_index, 0], errors[index, actual_index, 1]) * 100), 3
+        )
+        finding['score'] = round(float(actual.score), 4)
         findings.append(finding)
 
     paired = set(pairs.values())
@@ -354,8 +365,12 @@ def _compare(template, sample, pose, alignment, errors, limits, reliable,
     extras = [i for i in unmatched if surface is None or not _same_end_pattern(surface, sample, i)]
     if any(not reliable[index] for index in extras):
         return _result('review', '未匹配孔洞的置信度不足，需复核。', alignment)
-    findings.extend(_finding('extra', hole.center, hole.contours, width)
-                    for hole in (sample.holes[index] for index in extras))
+    for index in extras:
+        hole = sample.holes[index]
+        finding = _finding('extra', hole.center, hole.contours, width)
+        finding['area'] = round(float(hole.area), 1)
+        finding['score'] = round(float(hole.score), 4)
+        findings.append(finding)
     if len(unmatched) > len(extras):
         alignment['confirmed_end_marks'] = len(unmatched) - len(extras)
     defects = sum(finding['kind'] != 'ok' for finding in findings)

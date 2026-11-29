@@ -818,7 +818,9 @@
   }
   function renderCaptureHistory(server) {
     const history = Array.isArray(server.capture_history) ? server.capture_history : [];
-    const signature = history.map((item) => `${item.序号}|${item.文件夹}|${item.图像数量}|${item.采集状态}|${item.完成时间}`).join("\n");
+    const signature = history.map((item) => (
+      `${item.序号}|${item.文件夹}|${item.图像数量}|${item.采集状态}|${item.展开状态}|${item.保存状态 || ""}|${item.归档失败 ? 1 : 0}|${item.完成时间}`
+    )).join("\n");
     if (signature === state.historySignature) return;
     state.historySignature = signature;
     const totalImages = history.reduce((sum, item) => sum + Number(item.图像数量 || 0), 0);
@@ -843,11 +845,28 @@
       const images = document.createElement("span");
       images.textContent = `${item.图像数量 || 0} / ${item.预期图像数量 || 5}`;
       const status = document.createElement("span");
-      status.textContent = `${item.采集状态 || "未知"} · ${item.展开状态 || "未知"}`;
-      if (item.归档失败) status.textContent += " · 归档失败";
-      status.className = item.采集状态 === "完整" && item.展开状态 === "成功" && !item.归档失败 ? "history-ok" : "history-warn";
+      const saveState = item.保存状态 || "";
+      if (saveState === "unwrapping") {
+        status.textContent = `${item.采集状态 || "未知"} · 展开中`;
+        status.className = "history-warn";
+      } else if (saveState === "raw_saving") {
+        status.textContent = `${item.采集状态 || "未知"} · ${item.展开状态 || "未知"} · 保存原图中`;
+        status.className = item.采集状态 === "完整" && item.展开状态 === "成功" && !item.归档失败 ? "history-ok" : "history-warn";
+      } else {
+        status.textContent = `${item.采集状态 || "未知"} · ${item.展开状态 || "未知"}`;
+        if (item.归档失败) status.textContent += " · 归档失败";
+        status.className = item.采集状态 === "完整" && item.展开状态 === "成功" && !item.归档失败 && saveState !== "failed" ? "history-ok" : "history-warn";
+      }
       const completed = document.createElement("span");
-      completed.textContent = String(item.完成时间 || "").slice(11, 23) || "—";
+      if (item.完成时间) {
+        completed.textContent = String(item.完成时间).slice(11, 23) || "—";
+      } else if (saveState === "unwrapping") {
+        completed.textContent = "展开中...";
+      } else if (saveState === "raw_saving") {
+        completed.textContent = "保存中...";
+      } else {
+        completed.textContent = "—";
+      }
       row.append(seq, folder, images, status, completed);
       ui.historyList.appendChild(row);
     });

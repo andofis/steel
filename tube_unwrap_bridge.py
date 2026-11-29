@@ -39,29 +39,114 @@ class BridgeResult:
         return self.status == UnwrapStatus.OK.value and self.image is not None
 
 
-def _estimate_vertical_bounds(image: np.ndarray) -> Tuple[int, int]:
-    """Locate persistent tube end transitions in the line-scan image."""
+def _vertical_step_profile(image: np.ndarray) -> Tuple[np.ndarray, int]:
+    """Return signed persistent vertical step response (bright tube on darker background)."""
     height = int(image.shape[0])
     if height < 64:
         raise ValueError("图像高度过小，无法定位钢管端部")
     profile = cv2.reduce(image, 1, cv2.REDUCE_SUM, dtype=cv2.CV_64F).ravel() / image.shape[1]
-    smooth = np.convolve(profile, np.ones(21, dtype=np.float64) / 21.0, mode="same")
-    gradient = np.abs(np.diff(smooth))
-    if gradient.size < 32:
+    win = min(64, max(16, height // 120))
+    idx = np.arange(win, height - win)
+    if idx.size < 32:
         raise ValueError("图像高度过小，无法定位钢管端部")
+    cumsum = np.concatenate(([0.0], np.cumsum(profile)))
+    before = (cumsum[idx] - cumsum[idx - win]) / win
+    after = (cumsum[idx + win] - cumsum[idx]) / win
+    step = np.zeros(height, dtype=np.float64)
+    step[idx] = after - before
+    return step, win
 
-    top_start = max(16, int(height * 0.03))
-    top_end = min(int(height * 0.25), gradient.size)
-    bottom_start = max(256, int(height * 0.70))
-    bottom_end = min(int(height * 0.985), gradient.size)
+
+def _estimate_vertical_bounds(image: np.ndarray) -> Tuple[int, int]:
+    """Locate persistent tube end transitions in the line-scan image."""
+    height = int(image.shape[0])
+    step, win = _vertical_step_profile(image)
+
+    top_start = max(win, int(height * 0.03))
+    top_end = min(int(height * 0.25), height - win)
+    bottom_start = max(win, int(height * 0.70))
+    bottom_end = min(int(height * 0.985), height - win)
     if top_end <= top_start or bottom_end <= bottom_start:
         raise ValueError("钢管端部搜索范围无效")
 
-    top = top_start + int(np.argmax(gradient[top_start:top_end]))
-    bottom = bottom_start + int(np.argmax(gradient[bottom_start:bottom_end]))
+    top_slice = step[top_start:top_end]
+    bot_slice = -step[bottom_start:bottom_end]
+    top = top_start + int(np.argmax(top_slice if top_slice.max() > 0 else np.abs(top_slice)))
+    bottom = bottom_start + int(np.argmax(bot_slice if bot_slice.max() > 0 else np.abs(bot_slice)))
     if bottom - top < max(128, int(height * 0.3)):
         raise ValueError("未能可靠定位钢管上下端")
     return top, bottom
+
+
+def _reconcile_vertical_bounds(
+    frames: Sequence[np.ndarray], bounds: List[Tuple[int, int]],
+) -> List[Tuple[int, int]]:
+    """Repair a single outlier camera's end bound using the consensus pipe length across views."""
+    if len(frames) != 4 or len(bounds) != 4:
+        return bounds
+    spans = np.array([bottom - top for top, bottom in bounds], dtype=np.float64)
+    median_span = float(np.median(spans))
+    tolerance = max(120.0, 0.03 * median_span)
+    inliers = np.abs(spans - median_span) <= tolerance
+    if int(inliers.sum()) < 3:
+        return bounds
+
+    heights = np.array([int(frame.shape[0]) for frame in frames], dtype=np.float64)
+    inlier_indices = np.flatnonzero(inliers)
+    inlier_height = float(np.median(heights[inlier_indices]))
+    outlier_indices = [
+        int(index) for index in np.flatnonzero(~inliers)
+        # Dropped or extra line-scan frames genuinely alter that camera's tube span;
+        # never overwrite its bounds with a peer span from a different frame count.
+        if abs(heights[index] - inlier_height) < 128.0
+    ]
+    if not outlier_indices:
+        return bounds
+
+    peer_top_steps: List[float] = []
+    peer_bot_steps: List[float] = []
+    for peer in inlier_indices:
+        peer_step, _ = _vertical_step_profile(frames[int(peer)])
+        pt, pb = bounds[int(peer)]
+        peer_top_steps.append(float(peer_step[pt]))
+        peer_bot_steps.append(float(-peer_step[pb]))
+    min_top_step = max(2.0, 0.20 * float(np.median(peer_top_steps)))
+    min_bot_step = max(2.0, 0.20 * float(np.median(peer_bot_steps)))
+
+    target_span = float(np.median(spans[inlier_indices]))
+    margin = max(180, int(round(0.03 * target_span)))
+    repaired = list(bounds)
+    for index in outlier_indices:
+        frame = frames[index]
+        height = int(frame.shape[0])
+        step, win = _vertical_step_profile(frame)
+        top, bottom = bounds[index]
+        top_min = max(win, int(height * 0.03))
+        top_max = min(int(height * 0.25), height - win)
+        bot_min = max(win, int(height * 0.70))
+        bot_max = min(int(height * 0.985), height - win)
+        candidates: List[Tuple[float, int, int]] = []
+
+        # Hypothesis A: bottom is correct, refine top around bottom - target_span.
+        t_lo = max(top_min, int(round(bottom - target_span)) - margin)
+        t_hi = min(top_max, int(round(bottom - target_span)) + margin + 1)
+        if t_hi > t_lo and -step[bottom] >= min_bot_step:
+            best_t = t_lo + int(np.argmax(step[t_lo:t_hi]))
+            if step[best_t] >= min_top_step and bottom - best_t >= max(128, int(height * 0.3)):
+                candidates.append((float(step[best_t] - step[bottom]), best_t, bottom))
+
+        # Hypothesis B: top is correct, refine bottom around top + target_span.
+        b_lo = max(bot_min, int(round(top + target_span)) - margin)
+        b_hi = min(bot_max, int(round(top + target_span)) + margin + 1)
+        if b_hi > b_lo and step[top] >= min_top_step:
+            best_b = b_lo + int(np.argmax(-step[b_lo:b_hi]))
+            if -step[best_b] >= min_bot_step and best_b - top >= max(128, int(height * 0.3)):
+                candidates.append((float(step[top] - step[best_b]), top, best_b))
+
+        if candidates:
+            _, new_top, new_bottom = max(candidates, key=lambda item: item[0])
+            repaired[index] = (new_top, new_bottom)
+    return repaired
 
 
 class TubeUnwrapBridge:
@@ -168,6 +253,7 @@ class TubeUnwrapBridge:
         try:
             for image in arrays:
                 bounds_list.append(_estimate_vertical_bounds(image))
+            bounds_list = _reconcile_vertical_bounds(arrays, bounds_list)
             recipe = self._build_recipe(arrays, bounds_list, output_size)
             result = TubeUnwrapper(recipe).process(arrays, localization_executor=self.localization_executor)
         except Exception as exc:

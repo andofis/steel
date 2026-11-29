@@ -127,6 +127,7 @@ class SizeControlTest(unittest.TestCase):
             service = HikRobotService()
         service._log = Mock()
         self.addCleanup(service.executor.shutdown, wait=True)
+        self.addCleanup(service.raw_save_executor.shutdown, wait=True)
         self.addCleanup(service.preview_executor.shutdown, wait=True)
         return service
 

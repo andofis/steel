@@ -8,6 +8,7 @@ import atexit
 import functools
 import http.server
 import json
+import os
 import socket
 import threading
 import webbrowser
@@ -15,12 +16,19 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from hikrobot_camera import HikRobotService
-from pipe_inspection import PipeInspection
+from pipe_inspection import PipeInspection, PipelineCoordinator
+
+try:
+    import cv2 as _cv2
+    _cv2.setNumThreads(min(4, max(2, os.cpu_count() or 4)))
+except Exception:
+    pass
 
 ROOT = Path(__file__).resolve().parent
 SERVICE = HikRobotService()
 INSPECTION = PipeInspection(ROOT / "inspection_settings.json")
 SERVICE.on_panorama_ready = INSPECTION.submit
+COORDINATOR = PipelineCoordinator(INSPECTION, SERVICE)
 
 
 def find_available_port(preferred: int, attempts: int = 20) -> int:
@@ -74,7 +82,32 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json({"ok": True, "state": SERVICE.get_state()})
             return
         if path == "/api/inspection":
-            self.send_json({"ok": True, "state": INSPECTION.state()})
+            self.send_json({"ok": True, "state": INSPECTION.state(), "mode": SERVICE.mode})
+            return
+        if path.startswith("/api/inspection/templates/"):
+            suffix = path[len("/api/inspection/templates/"):].strip("/")
+            parts = [part for part in suffix.split("/") if part]
+            try:
+                if len(parts) == 1:
+                    self.send_json({"ok": True, "template": INSPECTION.get_template(parts[0])})
+                    return
+                if len(parts) == 2 and parts[1] == "image.png":
+                    payload, meta = INSPECTION.get_template_image(parts[0])
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("X-Template-Width", str(meta.get("width", "")))
+                    self.send_header("X-Template-Height", str(meta.get("height", "")))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_error_json("接口不存在", status=404)
+            except ValueError as exc:
+                self.send_error_json(str(exc), status=404)
+            except FileNotFoundError as exc:
+                self.send_error_json(str(exc), status=404)
+            except Exception as exc:
+                self.send_error_json(str(exc), status=500)
             return
         if path == "/api/inspection/result":
             query = parse_qs(parsed.query)
@@ -169,7 +202,8 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_json({"ok": True, "state": state})
                 return
             if path == "/api/inspection/enabled":
-                self.send_json({"ok": True, "state": INSPECTION.set_enabled(body.get("enabled"))})
+                state = COORDINATOR.set_enabled(body.get("enabled"))
+                self.send_json({"ok": True, "state": state, "mode": SERVICE.mode})
                 return
             if path == "/api/inspection/templates":
                 pipe_id = body.get("pipe_id")
@@ -180,6 +214,10 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
                 except (RuntimeError, FileNotFoundError) as exc:
                     raise RuntimeError("当前展开图已更新，请重新确认样管") from exc
                 state = INSPECTION.record_template(body.get("name"), png, info)
+                self.send_json({"ok": True, "state": state})
+                return
+            if path == "/api/inspection/templates/delete":
+                state = INSPECTION.delete_template(body.get("template_id"))
                 self.send_json({"ok": True, "state": state})
                 return
             if path == "/api/refresh":
@@ -193,21 +231,28 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_json({"ok": True, "state": SERVICE.connect_one(int(body.get("slot", -1)))})
                 return
             if path == "/api/disconnect":
+                COORDINATOR.release_acquisition()
                 self.send_json({"ok": True, "state": SERVICE.disconnect_all()})
                 return
             if path == "/api/disconnect/one":
-                self.send_json({"ok": True, "state": SERVICE.disconnect_one(int(body.get("slot", -1)))})
+                state = SERVICE.disconnect_one(int(body.get("slot", -1)))
+                if SERVICE.mode != "acquisition":
+                    COORDINATOR.release_acquisition()
+                self.send_json({"ok": True, "state": state})
                 return
             if path == "/api/preview/start":
+                COORDINATOR.release_acquisition()
                 self.send_json({"ok": True, "state": SERVICE.start_preview()})
                 return
             if path == "/api/preview/stop":
                 self.send_json({"ok": True, "state": SERVICE.stop_preview()})
                 return
             if path == "/api/acquisition/start":
+                COORDINATOR.release_acquisition()
                 self.send_json({"ok": True, "state": SERVICE.start_acquisition()})
                 return
             if path == "/api/acquisition/stop":
+                COORDINATOR.release_acquisition()
                 self.send_json({"ok": True, "state": SERVICE.stop_acquisition()})
                 return
             if path == "/api/acquisition/trigger":

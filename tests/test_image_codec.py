@@ -24,7 +24,11 @@ class ImageCodecTest(unittest.TestCase):
         for w, h, limit in ((1, 5, 1), (11, 7, 1), (7, 9, 12), (17, 13, 6), (1792, 256, 720)):
             with self.subTest(width=w, height=h, limit=limit):
                 src = np.arange(w * h, dtype=np.uint32).astype(np.uint8).reshape(h, w)
-                bmp = mono8_to_preview_bmp(w, h, src.tobytes(), limit)
+                raw = src.tobytes()
+                bmp = mono8_to_preview_bmp(w, h, raw, limit)
+                with patch.dict(sys.modules, {"numpy": None}):
+                    fallback = mono8_to_preview_bmp(w, h, raw, limit)
+                self.assertEqual(bmp, fallback)
                 image = cv2.imdecode(np.frombuffer(bmp, np.uint8), -1)
                 ow, oh = min(limit, w), max(1, int(h * min(1.0, limit / w)))
                 target = src[np.ix_(np.arange(oh) * h // oh, np.arange(ow) * w // ow)]

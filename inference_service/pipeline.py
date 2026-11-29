@@ -160,21 +160,13 @@ def _overlap_with_full_mask(pixels, origin, full, full_origin):
     return best_overlap, offset
 
 
-def _weak_edge_strip(box, pixels, origin):
-    """Reject thin, weak responses near a cut when another tile sees that region inside."""
-    if box.score >= EDGE_FRAGMENT_SCORE:
-        return False
+def _has_interior_view(box, pixels, origin):
+    """Return True when another tile sees the mask well inside its internal cuts."""
     offset_x, offset_y, width, height = cv2.boundingRect(pixels)
+    if width <= 0 or height <= 0:
+        return False
     left, top = origin[0] + offset_x, origin[1] + offset_y
     right, bottom = left + width, top + height
-    tile_x, tile_y = box.tile
-    near_x = left - tile_x <= EDGE_CONTACT or tile_x + TILE - right <= EDGE_CONTACT
-    near_y = ((tile_y > 0 and top - tile_y <= EDGE_CONTACT)
-              or (tile_y + TILE < WORK_HEIGHT and tile_y + TILE - bottom <= EDGE_CONTACT))
-    strip_x = 0 < width <= STRIP_CONTEXT and height >= 2 * width and near_x
-    strip_y = 0 < height <= STRIP_CONTEXT and width >= 2 * height and near_y
-    if not (strip_x or strip_y):
-        return False
     for other_x, other_y in WINDOWS:
         interior_top = other_y + STRIP_CONTEXT if other_y > 0 else 0
         interior_bottom = other_y + TILE - STRIP_CONTEXT if other_y + TILE < WORK_HEIGHT else WORK_HEIGHT
@@ -210,9 +202,6 @@ def _resolve_edge_masks(kept, found):
         packed = found[key]
         pixels = packed.unpack()
         origin = _working_origin(key.tile, packed.origin)
-        if _weak_edge_strip(key, pixels, origin):
-            discarded.add(key)
-            continue
         area = np.count_nonzero(pixels)
         matches = [(other, *_overlap_with_full_mask(pixels, origin, mask, full_origin))
                    for other, mask, full_origin in complete if other.tile != key.tile]
@@ -224,6 +213,10 @@ def _resolve_edge_masks(kept, found):
         if key.score >= EDGE_FRAGMENT_SCORE and len(partners) == 1 and partners[0][0].score >= key.score:
             other, offset = partners[0]
             joins.setdefault(other, []).append(((origin[0] + offset, origin[1]), pixels))
+            discarded.add(key)
+            continue
+        # Reject internal tile-cut clippings when an overlapping interior view found nothing there.
+        if not any(overlap > 0 for _, overlap, _ in matches) and _has_interior_view(key, pixels, origin):
             discarded.add(key)
     return discarded, joins
 

@@ -51,23 +51,29 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([hole["area"] for hole in holes], [1440.0])
         self.assertEqual(holes[0]["center"], [0.0, 110.0])
 
-    def test_discards_only_weak_thin_strips_with_an_alternate_valid_view(self):
+    def test_discards_uncorroborated_edge_detections_with_an_interior_view(self):
         width, height = WORKING_SIZE
         inside_tile, edge_tile = (0, 0), (0, 384)
         candidates = []
-        for x, w, h, score in [(100, 27, 10, .44), (200, 10, 10, .49), (300, 27, 10, .85)]:
-            key = project_tile_box(edge_tile, (x, 0, x + w, h, score), width, height, TILE)
+        # Include weak thin strips, high-confidence single-edge clippings, and corner clippings.
+        for x, y, w, h, score in [
+            (100, 0, 27, 10, .44),
+            (200, 0, 18, 30, .82),
+            (612, 624, 28, 16, .74),
+        ]:
+            key = project_tile_box(edge_tile, (x, y, x + w, y + h, score), width, height, TILE)
             pixels = np.ones((h, w), dtype=np.uint8)
-            candidates.append((key, PackedMask((x, 0), pixels.shape, np.packbits(pixels))))
+            candidates.append((key, PackedMask((x, y), pixels.shape, np.packbits(pixels))))
         image = np.zeros((height, width), dtype=np.uint8)
+        corner_inside_tile = (288, 768)
         with patch("inference_service.pipeline.tile_masks", side_effect=lambda tile, *_: iter(
             candidates if tile == edge_tile else ()
         )):
-            with patch("inference_service.pipeline.WINDOWS", (inside_tile, edge_tile)):
+            with patch("inference_service.pipeline.WINDOWS", (inside_tile, edge_tile, corner_inside_tile)):
                 holes = segment(image, 0, FakeRunner())
             with patch("inference_service.pipeline.WINDOWS", (edge_tile,)):
                 uncorroborated = segment(image, 0, FakeRunner())
-        self.assertEqual(sorted(hole["area"] for hole in holes), [100.0, 270.0])
+        self.assertEqual(holes, [])
         self.assertEqual(len(uncorroborated), 3)
 
     def test_merges_complementary_edge_pixels_into_one_mask_across_zero(self):

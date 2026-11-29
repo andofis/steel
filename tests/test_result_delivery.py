@@ -26,6 +26,7 @@ class ResultDeliveryTest(unittest.TestCase):
         self.addCleanup(out.cleanup)
         self.service.config["output_dir"] = out.name
         self.addCleanup(self.service.executor.shutdown, wait=True)
+        self.addCleanup(self.service.raw_save_executor.shutdown, wait=True)
         self.addCleanup(self.service.preview_executor.shutdown, wait=True)
         self.image = np.arange(24, dtype=np.uint8).reshape(6, 4)
         self.service.unwrap_bridge = SimpleNamespace(process_packets=lambda _, *, output_size: SimpleNamespace(
@@ -83,6 +84,7 @@ class ResultDeliveryTest(unittest.TestCase):
               patch.object(HikRobotService, "_initialize_sdk"), patch.object(HikRobotService, "_log")):
             restored = HikRobotService()
         self.addCleanup(restored.executor.shutdown, wait=True)
+        self.addCleanup(restored.raw_save_executor.shutdown, wait=True)
         self.addCleanup(restored.preview_executor.shutdown, wait=True)
         self.assertEqual(restored.get_latest_unwrapped(info["pipe_id"])[0], self.service.get_latest_unwrapped()[0])
         self.assertEqual(restored.get_state()["latest_unwrapped"]["panorama_seam"], info["panorama_seam"])
@@ -121,3 +123,72 @@ class ResultDeliveryTest(unittest.TestCase):
         self.assertEqual(info["archive_status"], "saved")
         self.assertIn("disk full", info["raw_archive_error"])
         self.assertEqual(self.service.get_state()["save_phase"], "failed")
+
+    def test_capture_history_visible_immediately_before_raw_archive_finishes(self):
+        for fail_unwrap in (False, True):
+            with self.subTest(fail_unwrap=fail_unwrap):
+                if fail_unwrap:
+                    self.service.unwrap_bridge = SimpleNamespace(
+                        process_packets=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("unwrap fail"))
+                    )
+                else:
+                    self.service.unwrap_bridge = SimpleNamespace(process_packets=lambda _, *, output_size: SimpleNamespace(
+                        ok=True, image=self.image, elapsed_ms=1, status="ok", message="", hole_count=0,
+                        bounds=(), input_shapes=((4, 6),) * 4, panorama_seam=PanoramaSeam(1, "shifted", 1, 0)))
+
+                raw_entered = threading.Event()
+                raw_release = threading.Event()
+                from image_codec import write_mono8_png as real_write_raw
+
+                def slow_raw(path, width, height, pixels):
+                    raw_entered.set()
+                    if not raw_release.wait(5):
+                        raise TimeoutError("test did not release raw write")
+                    return real_write_raw(path, width, height, pixels)
+
+                before_len = len(self.service.get_state()["capture_history"])
+                with patch("hikrobot_camera.write_mono8_png", side_effect=slow_raw):
+                    worker = self.service.executor.submit(self.service._save_pipe, self.frames(3000 + int(fail_unwrap)))
+                    try:
+                        self.assertTrue(raw_entered.wait(3))
+                        mid_history = self.service.get_state()["capture_history"]
+                        self.assertEqual(len(mid_history), before_len + 1)
+                        row = mid_history[-1]
+                        self.assertEqual(row["保存状态"], "raw_saving")
+                        self.assertEqual(row["展开状态"], "失败" if fail_unwrap else "成功")
+                        self.assertEqual(row["图像数量"], 0 if fail_unwrap else 1)
+                    finally:
+                        raw_release.set()
+                        worker.result(timeout=5)
+                final_history = self.service.get_state()["capture_history"]
+                self.assertEqual(len(final_history), before_len + 1)
+                done_row = final_history[-1]
+                self.assertEqual(done_row["序号"], row["序号"])
+                self.assertEqual(done_row["保存状态"], "completed")
+                self.assertEqual(done_row["图像数量"], 4 if fail_unwrap else 5)
+                self.assertTrue(done_row["完成时间"])
+
+    def test_finalize_detaches_session_without_blocking_assembly_under_capture_lock(self):
+        frames = {i: [FramePacket(i, 4, 3, 0, self.image[:3].tobytes(), captured_at=4000.0),
+                      FramePacket(i, 4, 3, 0, self.image[3:].tobytes(), captured_at=4000.1)]
+                  for i in range(4)}
+        self.service.capture_session = {
+            "started_at": 4000.0,
+            "collect_after": 4000.0,
+            "inactive_since": 4000.2,
+            "align_since": None,
+            "timeline": {"acquisition_started_at": 4000.0, "acquisition_started_iso": "2026-11-28T18:00:00.000", "events": []},
+            "frames": frames,
+        }
+        with patch.object(self.service.executor, "submit") as submit:
+            with self.service.capture_lock:
+                self.service._finalize_capture_session_locked("line_inactive")
+            self.assertIsNone(self.service.capture_session)
+        self.assertEqual(submit.call_count, 1)
+        fn, *args = submit.call_args.args
+        # Finalize must not concatenate frame bytes inside capture_lock.
+        self.assertNotEqual(fn, self.service._save_pipe)
+        fn(*args)
+        _, info = self.service.get_latest_unwrapped()
+        self.assertEqual(info["status"], "ok")
+        self.assertEqual(Path(info["file"]).with_name("cam_0.png").exists(), True)
