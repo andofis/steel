@@ -9,6 +9,9 @@
     singleViewTab: document.getElementById("singleViewTab"),
     quadViewTab: document.getElementById("quadViewTab"),
     unwrappedViewTab: document.getElementById("unwrappedViewTab"),
+    inspectionViewTab: document.getElementById("inspectionViewTab"),
+    consoleMainLayout: document.getElementById("consoleMainLayout"),
+    inspectionView: document.getElementById("inspectionView"),
     unwrappedView: document.getElementById("unwrappedView"),
     unwrappedImage: document.getElementById("unwrappedImage"),
     unwrapSizeForm: document.getElementById("unwrapSizeForm"),
@@ -88,9 +91,17 @@
     try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}"); }
     catch { return {}; }
   })();
+  const VALID_VIEWS = ["single", "quad", "unwrapped", "inspection"];
+  const requestedView = new URLSearchParams(window.location.search).get("view")
+    || window.location.hash.replace(/^#/, "");
+  const initialView = VALID_VIEWS.includes(requestedView)
+    ? requestedView
+    : VALID_VIEWS.includes(savedUi.view)
+      ? savedUi.view
+      : "single";
   const state = {
     selected: Number.isInteger(savedUi.selected) ? savedUi.selected : 0,
-    view: savedUi.view === "quad" ? "quad" : savedUi.view === "unwrapped" ? "unwrapped" : "single",
+    view: initialView,
     server: null,
     cards: [],
     viewports: [],
@@ -172,19 +183,24 @@
   }
 
   function setView(view, persist = true) {
-    state.view = ["single", "quad", "unwrapped"].includes(view) ? view : "single";
-    const showCameras = state.view !== "unwrapped";
+    state.view = VALID_VIEWS.includes(view) ? view : "single";
+    const isInspection = state.view === "inspection";
+    const showCameras = state.view === "single" || state.view === "quad";
+    if (ui.consoleMainLayout) ui.consoleMainLayout.hidden = isInspection;
+    if (ui.inspectionView) ui.inspectionView.hidden = !isInspection;
     ui.viewGrid.classList.toggle("hidden", !showCameras);
-    ui.unwrappedView.classList.toggle("hidden", showCameras);
+    ui.unwrappedView.classList.toggle("hidden", state.view !== "unwrapped");
     ui.viewGrid.classList.toggle("quad", state.view === "quad");
     ui.viewGrid.classList.toggle("single", state.view !== "quad");
     ui.singleViewTab.classList.toggle("active", state.view === "single");
     ui.quadViewTab.classList.toggle("active", state.view === "quad");
     ui.unwrappedViewTab.classList.toggle("active", state.view === "unwrapped");
+    if (ui.inspectionViewTab) ui.inspectionViewTab.classList.toggle("active", isInspection);
     updateViewportVisibility();
     updateSelectedCard();
     if (showCameras) renderFrames();
     if (persist) saveUiState();
+    window.dispatchEvent(new CustomEvent("console:viewchange", { detail: { view: state.view } }));
   }
 
   function setUnwrappedZoom(value) {
@@ -302,8 +318,11 @@
         const response = await fetch(`/api/unwrapped/wait?after=${encodeURIComponent(after)}`);
         if (!response.ok) throw new Error("结果通知暂不可用");
         const { result } = await response.json();
-        if (result) after = result.pipe_id;
-        if (result && updateUnwrappedResult(result)) {
+        if (result) {
+          after = result.pipe_id;
+          window.dispatchEvent(new CustomEvent("console:unwrapped", { detail: result }));
+        }
+        if (result && updateUnwrappedResult(result) && state.view !== "inspection") {
           setView("unwrapped");
           showCaptureFlash("展开图已生成");
         }
@@ -455,7 +474,7 @@
   }
 
   function renderFrames() {
-    if (state.view === "unwrapped") return;
+    if (state.view === "unwrapped" || state.view === "inspection") return;
     const now = performance.now();
     state.cards.forEach((card, index) => {
       drawCamera(index, card.querySelector(".camera-thumb"), now);
@@ -681,9 +700,11 @@
     );
     const resultReadyPhases = ["unwrapped_ready", "raw_saving", "raw_saved", "completed"];
     if (resultChanged && sameActiveSave && resultReadyPhases.includes(server.save_phase)) {
-      setView("unwrapped");
+      if (state.view !== "inspection") {
+        setView("unwrapped");
+        showCaptureFlash("展开图已生成");
+      }
       state.pendingUnwrappedReveal = false;
-      showCaptureFlash("展开图已生成");
       showToast(
         "展开图已生成",
         "已按所选尺寸发布展开图；保存状态见结果栏和采集记录。",
@@ -691,12 +712,13 @@
       );
     }
     if (server.pipe_count > previousPipes) {
-      showCaptureFlash("钢管处理完成");
+      if (state.view !== "inspection") showCaptureFlash("钢管处理完成");
       showToast("钢管处理完成", `累计 ${server.pipe_count} 根钢管，归档结果见采集记录。`, "success");
       state.previousPipeCount = server.pipe_count;
     } else if (state.previousPipeCount === 0) {
       state.previousPipeCount = server.pipe_count || 0;
     }
+    window.dispatchEvent(new CustomEvent("console:state", { detail: server }));
   }
 
   function updateSdkStatus(server) {
@@ -903,7 +925,7 @@
   }
 
   function pollPreviews() {
-    if (state.server?.preview_paused) return;
+    if (state.server?.preview_paused || state.view === "inspection") return;
     const cameras = state.server?.cameras || [];
     cameras.forEach((camera, index) => {
       if (camera.status !== "online" || state.previewInFlight[index]) return;
@@ -950,6 +972,7 @@
     ui.singleViewTab.addEventListener("click", () => setView("single"));
     ui.quadViewTab.addEventListener("click", () => setView("quad"));
     ui.unwrappedViewTab.addEventListener("click", () => setView("unwrapped"));
+    if (ui.inspectionViewTab) ui.inspectionViewTab.addEventListener("click", () => setView("inspection"));
     ui.unwrappedZoomOutBtn.addEventListener("click", () => setUnwrappedZoom(state.unwrappedZoom - 0.25));
     ui.unwrappedFitBtn.addEventListener("click", () => setUnwrappedZoom(1));
     ui.unwrappedZoomInBtn.addEventListener("click", () => setUnwrappedZoom(state.unwrappedZoom + 0.25));
@@ -983,6 +1006,9 @@
     window.addEventListener("resize", () => window.setTimeout(renderFrames, 120));
     document.addEventListener("keydown", (event) => {
       if (event.ctrlKey && event.key === "Enter") {
+        if (state.view === "inspection") return;
+        const tag = event.target?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
         event.preventDefault();
         runAction(ui.acquireBtn, "处理中", handleAcquisition);
       }
@@ -1017,6 +1043,14 @@
       }
     }, 800);
   }
+
+  window.consoleBus = {
+    showToast,
+    getView: () => state.view,
+    setView,
+    getServerState: () => state.server,
+    pollStateNow: pollState,
+  };
 
   init().catch((error) => {
     showToast("界面初始化失败", error.message || String(error), "error");

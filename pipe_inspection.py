@@ -5,21 +5,25 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import threading
 import time
 import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 
 DEFAULT_URL = "http://127.0.0.1:8766"
 BACKEND_TIMEOUTS = {"cpu": 180, "gpu": 30, "tensorrt": 30}
 BACKENDS = frozenset(BACKEND_TIMEOUTS)
+HISTORY_STATUSES = frozenset({"pass", "fail", "review", "error"})
+_PIPE_TIMESTAMP_RE = re.compile(r"(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_(\d{3}))?")
 TOLERANCE_LIMITS = {
     "max_rotation_deg": (180, 0, 180),
     "max_axial_pct": (5, 0, 25),
@@ -97,6 +101,103 @@ def segment_panorama(url, png, backend, cut_x, width, height):
     return result
 
 
+def _format_epoch_iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch).isoformat(timespec="seconds")
+
+
+def _timestamp_from_name(name: str) -> str:
+    match = _PIPE_TIMESTAMP_RE.search(name)
+    if not match:
+        return ""
+    year, month, day, hour, minute, second, ms = match.groups()
+    base = f"{year}-{month}-{day}T{hour}:{minute}:{second}"
+    return f"{base}.{ms}" if ms else base
+
+
+def _resolve_history_dir(archive_root: Path, folder_name: str) -> Path:
+    if (
+        not isinstance(folder_name, str)
+        or not folder_name
+        or folder_name in (".", "..")
+        or "/" in folder_name
+        or "\\" in folder_name
+        or "\x00" in folder_name
+        or Path(folder_name).name != folder_name
+    ):
+        raise ValueError("无效的历史记录编号")
+    root = Path(archive_root).resolve()
+    target = (root / folder_name).resolve()
+    if target.parent != root or not target.is_dir():
+        raise FileNotFoundError("未找到对应的历史检测记录")
+    return target
+
+
+def _read_capture_meta(folder: Path) -> dict:
+    capture_path = folder / "capture.json"
+    if not capture_path.is_file():
+        return {}
+    try:
+        data = json.loads(capture_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _extract_timestamps(folder: Path, insp_mtime: float, capture_meta: dict) -> tuple[str, str]:
+    captured_at = str(capture_meta.get("captured_at") or "").strip()
+    if not captured_at:
+        captured_at = _timestamp_from_name(folder.name)
+    inspected_at = _format_epoch_iso(insp_mtime)
+    if not captured_at:
+        captured_at = inspected_at
+    return captured_at, inspected_at
+
+
+def _summarize_inspection(folder: Path, data: dict, captured_at: str, inspected_at: str, has_image: bool) -> dict:
+    findings = data.get("findings") if isinstance(data.get("findings"), list) else []
+    ok_count = 0
+    defect_counts: dict[str, int] = {}
+    for item in findings:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "")
+        if kind == "ok":
+            ok_count += 1
+        elif kind:
+            defect_counts[kind] = defect_counts.get(kind, 0) + 1
+    defect_count = sum(defect_counts.values())
+    alignment = data.get("alignment") if isinstance(data.get("alignment"), dict) else None
+    folder_name = folder.name
+    pipe_id = str(data.get("pipe_id") or folder_name)
+    status = str(data.get("status") or "error")
+    hole_count = data.get("hole_count")
+    if hole_count is None and findings:
+        hole_count = len([f for f in findings if isinstance(f, dict) and f.get("kind") != "missing"])
+    return {
+        "folder_name": folder_name,
+        "pipe_id": pipe_id,
+        "status": status,
+        "template_id": str(data.get("template_id") or ""),
+        "template_name": str(data.get("template_name") or ""),
+        "backend": str(data.get("backend") or ""),
+        "reason": str(data.get("reason") or ""),
+        "hole_count": hole_count,
+        "ok_count": ok_count,
+        "defect_count": defect_count,
+        "defect_counts": defect_counts,
+        "width": data.get("width"),
+        "height": data.get("height"),
+        "inspection_ms": data.get("inspection_ms"),
+        "inference_ms": data.get("inference_ms"),
+        "after_last_frame_ms": data.get("after_last_frame_ms"),
+        "flipped": alignment.get("flipped") if alignment is not None else None,
+        "captured_at": captured_at,
+        "inspected_at": inspected_at,
+        "has_image": has_image,
+        "image_url": f"/api/inspection/history/{quote(folder_name, safe='')}/image.png" if has_image else "",
+    }
+
+
 class PipeInspection:
     def __init__(self, index: Path, url: str | None = None):
         self.index = index
@@ -107,6 +208,8 @@ class PipeInspection:
         self._closed = False
         self._recording = False
         self._results = OrderedDict()
+        self._history_lock = threading.Lock()
+        self._history_cache: OrderedDict[str, tuple[tuple[int, int, int, bool], dict]] = OrderedDict()
         self._templates = {}
         self._active = ""
         self._backend = "cpu"
@@ -397,6 +500,162 @@ class PipeInspection:
                         ],
                     }
             return dict(result) if result else None
+
+    def _load_history_summary(self, folder: Path) -> dict | None:
+        insp_path = folder / "inspection.json"
+        try:
+            insp_stat = insp_path.stat()
+        except OSError:
+            return None
+        cap_path = folder / "capture.json"
+        try:
+            cap_mtime_ns = cap_path.stat().st_mtime_ns
+        except OSError:
+            cap_mtime_ns = 0
+        has_image = (folder / "unwrapped.png").is_file()
+        signature = (insp_stat.st_mtime_ns, insp_stat.st_size, cap_mtime_ns, has_image)
+        cache_key = str(insp_path)
+        with self._history_lock:
+            cached = self._history_cache.get(cache_key)
+            if cached is not None and cached[0] == signature:
+                self._history_cache.move_to_end(cache_key)
+                return dict(cached[1])
+        try:
+            data = json.loads(insp_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        capture_meta = _read_capture_meta(folder) if cap_mtime_ns else {}
+        captured_at, inspected_at = _extract_timestamps(folder, insp_stat.st_mtime, capture_meta)
+        summary = _summarize_inspection(folder, data, captured_at, inspected_at, has_image)
+        with self._history_lock:
+            self._history_cache[cache_key] = (signature, summary)
+            self._history_cache.move_to_end(cache_key)
+            while len(self._history_cache) > 2000:
+                self._history_cache.popitem(last=False)
+        return dict(summary)
+
+    def list_history(
+        self,
+        archive_root: Path,
+        *,
+        status: str = "",
+        query: str = "",
+        limit: int = 200,
+        offset: int = 0,
+    ) -> dict:
+        root = Path(archive_root)
+        status_filter = (status or "").strip().lower()
+        if status_filter == "all":
+            status_filter = ""
+        if status_filter and status_filter not in HISTORY_STATUSES:
+            raise ValueError("无效的状态筛选条件")
+        limit = max(1, min(500, int(limit)))
+        offset = max(0, int(offset))
+        needle = (query or "").strip().lower()
+
+        with self._condition:
+            template_ids = set(self._templates.keys())
+
+        entries: list[dict] = []
+        if root.is_dir():
+            try:
+                folders = [item for item in root.iterdir() if item.is_dir()]
+            except OSError:
+                folders = []
+            for folder in folders:
+                summary = self._load_history_summary(folder)
+                if summary is None:
+                    continue
+                summary["template_exists"] = bool(summary["template_id"] and summary["template_id"] in template_ids)
+                entries.append(summary)
+
+        entries.sort(
+            key=lambda item: (item["captured_at"], item["inspected_at"], item["folder_name"]),
+            reverse=True,
+        )
+
+        counts = {"pass": 0, "fail": 0, "review": 0, "error": 0}
+        for item in entries:
+            st = item["status"]
+            if st in counts:
+                counts[st] += 1
+
+        filtered = entries
+        if status_filter:
+            filtered = [item for item in filtered if item["status"] == status_filter]
+        if needle:
+            filtered = [
+                item for item in filtered
+                if needle in item["pipe_id"].lower()
+                or needle in item["folder_name"].lower()
+                or needle in item["template_name"].lower()
+                or needle in item["reason"].lower()
+                or needle in item["captured_at"].lower()
+                or needle in item["backend"].lower()
+            ]
+
+        return {
+            "total": len(entries),
+            "filtered": len(filtered),
+            "counts": counts,
+            "items": filtered[offset:offset + limit],
+            "output_dir": str(root),
+        }
+
+    def get_history_detail(self, archive_root: Path, folder_name: str) -> dict:
+        folder = _resolve_history_dir(archive_root, folder_name)
+        insp_path = folder / "inspection.json"
+        if not insp_path.is_file():
+            raise FileNotFoundError("该批次未保存检测结果文件")
+        try:
+            insp_stat = insp_path.stat()
+            data = json.loads(insp_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"无法解析历史检测结果：{exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("历史检测结果格式无效")
+        capture_meta = _read_capture_meta(folder)
+        captured_at, inspected_at = _extract_timestamps(folder, insp_stat.st_mtime, capture_meta)
+        has_image = (folder / "unwrapped.png").is_file()
+        with self._condition:
+            template_exists = bool(data.get("template_id") and data.get("template_id") in self._templates)
+        return {
+            "folder_name": folder.name,
+            "pipe_id": str(data.get("pipe_id") or folder.name),
+            "captured_at": captured_at,
+            "inspected_at": inspected_at,
+            "has_image": has_image,
+            "image_url": f"/api/inspection/history/{quote(folder.name, safe='')}/image.png" if has_image else "",
+            "template_exists": template_exists,
+            "result": data,
+        }
+
+    def get_history_image(self, archive_root: Path, folder_name: str) -> tuple[bytes, dict]:
+        folder = _resolve_history_dir(archive_root, folder_name)
+        image_path = folder / "unwrapped.png"
+        if not image_path.is_file():
+            raise FileNotFoundError("该历史记录未保存展开图")
+        meta = {"width": "", "height": "", "pipe_id": folder.name}
+        insp_path = folder / "inspection.json"
+        if insp_path.is_file():
+            try:
+                data = json.loads(insp_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    if data.get("width"):
+                        meta["width"] = data["width"]
+                    if data.get("height"):
+                        meta["height"] = data["height"]
+                    if data.get("pipe_id"):
+                        meta["pipe_id"] = data["pipe_id"]
+            except (OSError, ValueError):
+                pass
+        return image_path.read_bytes(), meta
+
+    @staticmethod
+    def resolve_history_folder(archive_root: Path, folder_name: str) -> Path:
+        return _resolve_history_dir(archive_root, folder_name)
 
 
 class PipelineCoordinator:

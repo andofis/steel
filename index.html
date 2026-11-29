@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>四相机钢管图像采集控制台</title>
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="inspection.css">
 </head>
 <body>
   <div class="app-shell">
@@ -35,10 +36,12 @@
         <button class="view-tab" id="unwrappedViewTab" type="button">
           <span class="tab-index">03</span> 展开结果
         </button>
+        <button class="view-tab" id="inspectionViewTab" type="button">
+          <span class="tab-index">04</span> 流水线检测<span class="tab-live-dot" id="inspectionTabDot" hidden aria-hidden="true"></span>
+        </button>
       </nav>
 
       <div class="top-status">
-        <a class="inspection-link" href="inspection.html">流水线检测</a>
         <div class="scope-badge"><span id="sdkBadgeDot"></span><span id="sdkBadgeText">MVS SDK 检测中</span></div>
         <div class="clock-block">
           <strong id="clockTime">--:--:--</strong>
@@ -47,7 +50,7 @@
       </div>
     </header>
 
-    <main class="main-layout">
+    <main class="main-layout" id="consoleMainLayout">
       <aside class="sidebar panel">
         <div class="panel-heading">
           <div>
@@ -338,6 +341,236 @@
       </aside>
     </main>
 
+    <section class="inspection-view" id="inspectionView" aria-label="流水线检测" hidden>
+      <div class="inspection-workspace" id="inspectionWorkspace">
+        <aside class="inspection-history-panel panel" id="pipeHistoryPanel" aria-label="历史检测记录">
+          <div class="panel-heading inspection-history-heading">
+            <div>
+              <span class="section-kicker">INSPECTION HISTORY</span>
+              <h2>历史检测记录</h2>
+            </div>
+            <div class="inspection-history-head-actions">
+              <span class="count-pill" id="pipeHistoryCount">0 条</span>
+              <button type="button" class="history-icon-btn" id="pipeHistoryRefreshBtn" title="刷新历史检测记录" aria-label="刷新历史检测记录">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 4v5h5M4 13a8.1 8.1 0 0 0 15.5 2M20 20v-5h-5"/></svg>
+              </button>
+              <button type="button" class="history-icon-btn" id="pipeHistoryCollapseBtn" title="收起历史面板" aria-label="收起历史面板">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="inspection-history-livebar">
+            <span class="history-live-indicator" id="pipeHistoryModeBadge" data-mode="live">实时跟踪</span>
+            <button type="button" class="history-return-live-btn" id="pipeHistoryReturnLiveBtn" hidden>返回实时最新</button>
+          </div>
+
+          <div class="inspection-history-stats" id="pipeHistoryStats" aria-label="历史结果统计">
+            <span class="hstat ok">通过 <strong id="pipeHistoryPassCount">0</strong></span>
+            <span class="hstat fail">不通过 <strong id="pipeHistoryFailCount">0</strong></span>
+            <span class="hstat review">复核 <strong id="pipeHistoryReviewCount">0</strong></span>
+            <span class="hstat error">失败 <strong id="pipeHistoryErrorCount">0</strong></span>
+          </div>
+
+          <div class="inspection-history-filters" id="pipeHistoryFilters" role="tablist" aria-label="按结果筛选">
+            <button type="button" role="tab" data-history-status="" aria-selected="true" class="active">全部</button>
+            <button type="button" role="tab" data-history-status="pass" aria-selected="false">通过</button>
+            <button type="button" role="tab" data-history-status="fail" aria-selected="false">不通过</button>
+            <button type="button" role="tab" data-history-status="review" aria-selected="false">待复核</button>
+            <button type="button" role="tab" data-history-status="error" aria-selected="false">失败</button>
+          </div>
+
+          <div class="inspection-history-search-wrap">
+            <input type="search" id="pipeHistorySearch" placeholder="搜索批次号、模板名、原因..." autocomplete="off" aria-label="搜索历史检测记录">
+          </div>
+
+          <div class="inspection-history-list" id="pipeHistoryList" role="listbox" aria-label="历史检测列表">
+            <div class="inspection-history-empty">正在读取历史检测记录...</div>
+          </div>
+        </aside>
+
+        <section class="inspection-viewer panel" aria-labelledby="inspectionViewerTitle">
+          <header class="inspection-viewer-header">
+            <div class="inspection-viewer-left">
+              <button type="button" class="history-expand-btn" id="pipeHistoryExpandBtn" hidden title="展开历史检测记录">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+                历史记录
+              </button>
+              <div class="inspection-viewer-title">
+                <h2 id="inspectionViewerTitle">钢管展开图</h2>
+                <p id="pipeImageMeta"></p>
+              </div>
+            </div>
+            <div class="inspection-viewer-controls">
+              <div class="inspection-mode-tabs" role="tablist" aria-label="视图模式">
+                <button type="button" role="tab" id="pipeCurrentTabBtn" data-view-mode="current" aria-selected="true" class="active">本次检测</button>
+                <button type="button" role="tab" data-view-mode="template" aria-selected="false" disabled>模板视图</button>
+                <button type="button" role="tab" data-view-mode="compare" aria-selected="false" disabled>模板对比</button>
+              </div>
+              <div class="inspection-zoom" role="group" aria-label="展开图缩放">
+                <button type="button" data-zoom="fit" disabled>整管</button>
+                <button type="button" data-zoom="actual" disabled>原像素</button>
+                <button type="button" data-zoom="out" aria-label="缩小" disabled>−</button>
+                <button type="button" data-zoom="in" aria-label="放大" disabled>＋</button>
+              </div>
+            </div>
+          </header>
+
+          <div class="inspection-history-banner" id="pipeHistoryBanner" hidden>
+            <div class="history-banner-info">
+              <span class="history-banner-tag">历史回看</span>
+              <strong id="pipeHistoryBannerText"></strong>
+              <span id="pipeHistoryBannerMeta"></span>
+            </div>
+            <div class="history-banner-actions">
+              <button type="button" id="pipeHistoryPrevBtn" title="上一条（更新）">‹ 上一条</button>
+              <button type="button" id="pipeHistoryNextBtn" title="下一条（更早）">下一条 ›</button>
+              <button type="button" id="pipeHistoryOpenFolderBtn" title="在资源管理器中打开该批次目录">打开目录</button>
+              <button type="button" class="history-banner-live-btn" id="pipeHistoryBackToLiveBtn">返回实时检测</button>
+            </div>
+          </div>
+
+          <div class="inspection-stage" id="pipeViewerStage" data-mode="current">
+            <div class="inspection-pane" id="templatePane" hidden>
+              <div class="inspection-pane-bar">
+                <div class="inspection-pane-heading">
+                  <strong id="templatePaneTitle">模板分割</strong>
+                  <span id="templatePaneMeta"></span>
+                </div>
+                <label class="inspection-inline-toggle" id="templateFlipWrap" hidden>
+                  <input type="checkbox" id="templateFollowFlip" checked>
+                  <span>跟随本次掉头方向</span>
+                </label>
+              </div>
+              <div class="inspection-scroll" id="templateImageScroll" tabindex="0" aria-label="模板展开图滚动区域">
+                <div class="inspection-image-stack" id="templateImageStack">
+                  <img id="templateImage" alt="模板钢管展开图" hidden>
+                  <canvas id="templateOverlay" aria-hidden="true" hidden></canvas>
+                </div>
+                <div class="inspection-placeholder" id="templateImagePlaceholder">
+                  <strong>未选择模板</strong>
+                  <p>请先录入或在右侧选择一个检测模板。</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="inspection-pane" id="currentPane">
+              <div class="inspection-pane-bar" id="currentPaneBar" hidden>
+                <div class="inspection-pane-heading">
+                  <strong id="currentPaneTitle">本次分割</strong>
+                  <span id="currentPaneMeta"></span>
+                </div>
+                <label class="inspection-inline-toggle" id="compareRefWrap">
+                  <input type="checkbox" id="showRefOverlay" checked>
+                  <span>叠加模板参考轮廓</span>
+                </label>
+              </div>
+              <div class="inspection-scroll" id="pipeImageScroll" tabindex="0" aria-label="展开图滚动区域">
+                <div class="inspection-image-stack" id="pipeImageStack">
+                  <img id="pipeUnwrappedImage" alt="当前钢管展开图" hidden>
+                  <canvas id="pipeInspectionOverlay" aria-hidden="true" hidden></canvas>
+                </div>
+                <div class="inspection-placeholder" id="pipeImagePlaceholder">
+                  <strong>暂无展开图</strong>
+                  <p>点击“开启流水线检测”将自动启动四路触发采集并更新展开图，也可点击左侧历史记录查看过往结果。</p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <details class="inspection-compare-drawer" id="pipeCompareDrawer" hidden>
+            <summary>
+              <span id="pipeCompareDrawerTitle">孔洞对比明细</span>
+              <span id="pipeCompareDrawerSummary" class="compare-drawer-summary"></span>
+            </summary>
+            <div class="inspection-compare-table-wrap">
+              <table class="inspection-compare-table">
+                <thead id="pipeCompareHead"></thead>
+                <tbody id="pipeCompareBody"></tbody>
+              </table>
+            </div>
+          </details>
+
+          <div class="inspection-legend" aria-label="掩膜图例">
+            <span class="legend-ok">合格孔</span>
+            <span class="legend-defect">异常孔</span>
+            <span class="legend-missing">漏孔位置</span>
+            <span class="legend-template">模板参考轮廓</span>
+            <label class="inspection-legend-toggle" id="currentRefToggleWrap" hidden>
+              <input type="checkbox" id="showCurrentRefOverlay">
+              <span>叠加模板轮廓</span>
+            </label>
+          </div>
+        </section>
+
+        <aside class="inspection-sidebar" aria-label="判定与设置">
+          <section class="inspection-panel panel" aria-labelledby="inspectionResultTitle">
+            <div class="inspection-panel-head">
+              <div class="inspection-panel-head-title">
+                <h2 id="inspectionResultTitle">判定结果</h2>
+                <span class="verdict-source-badge" id="pipeVerdictSourceBadge" hidden>历史记录</span>
+              </div>
+              <span id="pipeLineState" class="inspection-line-state">正在读取状态</span>
+            </div>
+            <div id="pipeInspectionStatus" class="inspection-status" role="status">
+              <strong id="pipeVerdict">正在读取检测设置</strong>
+              <p id="pipeVerdictDetail" hidden></p>
+            </div>
+          </section>
+
+          <section class="inspection-panel panel" aria-labelledby="inspectionControlsTitle">
+            <h2 id="inspectionControlsTitle">检测设置</h2>
+            <div class="inspection-fields">
+              <label for="pipeTemplateSelect">检测模板</label>
+              <select id="pipeTemplateSelect" disabled>
+                <option value="">请选择模板</option>
+              </select>
+              <div class="template-actions">
+                <button id="pipeViewTemplate" type="button" disabled>查看模板</button>
+                <button id="pipeCompareTemplate" type="button" disabled>对比本次</button>
+                <button id="pipeDeleteTemplate" class="danger-button" type="button" disabled>删除模板</button>
+              </div>
+              <div id="pipeDeleteConfirm" class="inspection-delete-confirm" hidden>
+                <p id="pipeDeleteConfirmText"></p>
+                <div>
+                  <button id="pipeConfirmDeleteBtn" class="danger-button" type="button">确认删除</button>
+                  <button id="pipeCancelDeleteBtn" type="button">取消</button>
+                </div>
+              </div>
+              <button id="pipeRecordTemplate" type="button" disabled>录入当前样管</button>
+              <form id="pipeTemplateForm" class="inspection-enroll" hidden>
+                <label for="pipeTemplateName">合格样管模板名</label>
+                <input id="pipeTemplateName" name="name" required maxlength="60" autocomplete="off">
+                <div>
+                  <button type="submit">确认录入</button>
+                  <button id="pipeCancelTemplate" type="button">取消</button>
+                </div>
+              </form>
+              <label for="pipeInferenceBackend">推理设备</label>
+              <select id="pipeInferenceBackend" disabled>
+                <option value="cpu">CPU</option>
+                <option value="gpu">GPU · ONNX</option>
+                <option value="tensorrt">GPU · TensorRT FP16</option>
+              </select>
+              <button class="inspection-toggle" id="pipeInspectionToggle" type="button" aria-pressed="false" disabled>开启流水线检测</button>
+              <p class="inspection-hint">开启后将自动连接相机并启动触发采集，无需先切回采图页手动开启。</p>
+            </div>
+            <details class="inspection-limits">
+              <summary>对齐限位与孔洞公差</summary>
+              <form id="pipeInspectionLimits">
+                <label>圆周转角 ±° <input name="max_rotation_deg" type="number" min="0" max="180" step="0.1" required disabled></label>
+                <label>轴向平移 ±% <input name="max_axial_pct" type="number" min="0" max="25" step="0.01" required disabled></label>
+                <label>孔位偏差 % <input name="position_pct" type="number" min="0.01" max="5" step="0.01" required disabled></label>
+                <label>面积偏差 % <input name="size_pct" type="number" min="0" max="100" step="0.1" required disabled></label>
+                <label>最小形状重叠 % <input name="shape_iou" type="number" min="0" max="100" step="0.1" required disabled></label>
+                <button type="submit" disabled>保存公差</button>
+              </form>
+            </details>
+          </section>
+        </aside>
+      </div>
+    </section>
+
     <footer class="statusbar">
       <div class="status-left">
         <span class="status-dot" id="footerDot"></span>
@@ -378,5 +611,6 @@
   </template>
 
   <script src="app.js"></script>
+  <script src="pipe_inspection_ui.js"></script>
 </body>
 </html>

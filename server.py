@@ -9,11 +9,12 @@ import functools
 import http.server
 import json
 import os
+import platform
 import socket
 import threading
 import webbrowser
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from hikrobot_camera import HikRobotService
 from pipe_inspection import PipeInspection, PipelineCoordinator
@@ -83,6 +84,52 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
             return
         if path == "/api/inspection":
             self.send_json({"ok": True, "state": INSPECTION.state(), "mode": SERVICE.mode})
+            return
+        if path == "/api/inspection/history":
+            query = parse_qs(parsed.query)
+            try:
+                limit = int(query.get("limit", ["200"])[0])
+                offset = int(query.get("offset", ["0"])[0])
+                payload = INSPECTION.list_history(
+                    SERVICE.output_dir(create=False),
+                    status=query.get("status", [""])[0],
+                    query=query.get("q", [""])[0],
+                    limit=limit,
+                    offset=offset,
+                )
+                self.send_json({"ok": True, **payload})
+            except ValueError as exc:
+                self.send_error_json(str(exc), status=400)
+            except Exception as exc:
+                self.send_error_json(str(exc), status=500)
+            return
+        if path.startswith("/api/inspection/history/"):
+            suffix = path[len("/api/inspection/history/"):].strip("/")
+            parts = [part for part in suffix.split("/") if part]
+            try:
+                if len(parts) == 1:
+                    folder_name = unquote(parts[0])
+                    record = INSPECTION.get_history_detail(SERVICE.output_dir(create=False), folder_name)
+                    self.send_json({"ok": True, "record": record})
+                    return
+                if len(parts) == 2 and parts[1] == "image.png":
+                    folder_name = unquote(parts[0])
+                    payload, meta = INSPECTION.get_history_image(SERVICE.output_dir(create=False), folder_name)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("X-Unwrapped-Width", str(meta.get("width", "")))
+                    self.send_header("X-Unwrapped-Height", str(meta.get("height", "")))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_error_json("接口不存在", status=404)
+            except ValueError as exc:
+                self.send_error_json(str(exc), status=400)
+            except FileNotFoundError as exc:
+                self.send_error_json(str(exc), status=404)
+            except Exception as exc:
+                self.send_error_json(str(exc), status=500)
             return
         if path.startswith("/api/inspection/templates/"):
             suffix = path[len("/api/inspection/templates/"):].strip("/")
@@ -220,6 +267,15 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
                 state = INSPECTION.delete_template(body.get("template_id"))
                 self.send_json({"ok": True, "state": state})
                 return
+            if path == "/api/inspection/history/open-folder":
+                folder_name = body.get("folder_name") or body.get("pipe_id") or ""
+                folder = INSPECTION.resolve_history_folder(SERVICE.output_dir(create=False), folder_name)
+                if platform.system() == "Windows":
+                    os.startfile(str(folder))  # type: ignore[attr-defined]
+                else:
+                    raise RuntimeError("打开目录仅支持 Windows")
+                self.send_json({"ok": True, "path": str(folder)})
+                return
             if path == "/api/refresh":
                 count = SERVICE.refresh_devices(quiet=False)
                 self.send_json({"ok": True, "device_count": count, "state": SERVICE.get_state()})
@@ -275,6 +331,8 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error_json("接口不存在", status=404)
         except ValueError as exc:
             self.send_error_json(str(exc), status=400)
+        except FileNotFoundError as exc:
+            self.send_error_json(str(exc), status=404)
         except RuntimeError as exc:
             self.send_error_json(str(exc), status=409)
         except Exception as exc:

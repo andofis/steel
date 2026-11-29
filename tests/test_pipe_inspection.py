@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -179,3 +180,136 @@ class PipeInspectionTest(unittest.TestCase):
             external_coord.set_enabled(False)
             self.assertEqual(external_service.stop_calls, 0)
             self.assertEqual(external_service.mode, "acquisition")
+
+    def test_history_listing_filtering_detail_image_and_path_safety(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            captures = root / "captures"
+            captures.mkdir()
+
+            def write_case(folder_name, inspection_data, *, png_bytes=None, captured_at=None):
+                folder = captures / folder_name
+                folder.mkdir()
+                (folder / "inspection.json").write_text(
+                    json.dumps(inspection_data, ensure_ascii=False), encoding="utf-8"
+                )
+                if png_bytes is not None:
+                    (folder / "unwrapped.png").write_bytes(png_bytes)
+                if captured_at is not None:
+                    (folder / "capture.json").write_text(
+                        json.dumps({"pipe_id": folder_name, "captured_at": captured_at}), encoding="utf-8"
+                    )
+
+            write_case(
+                "pipe_20261128_100000_001",
+                {
+                    "pipe_id": "pipe_20261128_100000_001",
+                    "status": "pass",
+                    "template_id": "tmpl-old",
+                    "template_name": "模板A",
+                    "backend": "tensorrt",
+                    "width": 100,
+                    "height": 400,
+                    "hole_count": 2,
+                    "reason": "孔洞检测结果符合设定公差。",
+                    "findings": [{"kind": "ok"}, {"kind": "ok"}],
+                },
+                png_bytes=b"PNG-A",
+                captured_at="2026-11-28T10:00:00.001",
+            )
+            write_case(
+                "pipe_20261129_120000_002",
+                {
+                    "pipe_id": "pipe_20261129_120000_002",
+                    "status": "fail",
+                    "template_id": "tmpl-old",
+                    "template_name": "模板B",
+                    "backend": "gpu",
+                    "width": 100,
+                    "height": 400,
+                    "hole_count": 3,
+                    "reason": "发现 1 处孔洞异常。",
+                    "findings": [{"kind": "ok"}, {"kind": "ok"}, {"kind": "extra"}],
+                },
+                png_bytes=b"PNG-B",
+                captured_at="2026-11-29T12:00:00.002",
+            )
+            write_case(
+                "pipe_20261129_130000_003",
+                {
+                    "pipe_id": "pipe_20261129_130000_003",
+                    "status": "error",
+                    "template_id": "tmpl-old",
+                    "template_name": "模板B",
+                    "backend": "cpu",
+                    "width": None,
+                    "height": None,
+                    "reason": "展开图生成失败",
+                    "findings": [],
+                },
+                png_bytes=None,
+                captured_at="2026-11-29T13:00:00.003",
+            )
+            # Corrupt inspection.json and folder without inspection.json should be skipped gracefully.
+            bad_dir = captures / "pipe_corrupt"
+            bad_dir.mkdir()
+            (bad_dir / "inspection.json").write_text("{not-json", encoding="utf-8")
+            (captures / "pipe_no_inspection").mkdir()
+
+            with PipeInspection(root / "index.json") as controller:
+                all_hist = controller.list_history(captures)
+                self.assertEqual(all_hist["total"], 3)
+                self.assertEqual(all_hist["filtered"], 3)
+                self.assertEqual(all_hist["counts"], {"pass": 1, "fail": 1, "review": 0, "error": 1})
+                # Sorted newest first
+                self.assertEqual(
+                    [item["pipe_id"] for item in all_hist["items"]],
+                    [
+                        "pipe_20261129_130000_003",
+                        "pipe_20261129_120000_002",
+                        "pipe_20261128_100000_001",
+                    ],
+                )
+                self.assertFalse(all_hist["items"][0]["has_image"])
+                self.assertTrue(all_hist["items"][1]["has_image"])
+                self.assertEqual(all_hist["items"][1]["defect_count"], 1)
+                self.assertEqual(all_hist["items"][1]["defect_counts"], {"extra": 1})
+                self.assertFalse(all_hist["items"][1]["template_exists"])
+
+                # Status filter & search query
+                fail_only = controller.list_history(captures, status="fail")
+                self.assertEqual(fail_only["total"], 3)
+                self.assertEqual(fail_only["filtered"], 1)
+                self.assertEqual(fail_only["items"][0]["pipe_id"], "pipe_20261129_120000_002")
+
+                query_hit = controller.list_history(captures, query="模板a")
+                self.assertEqual([item["pipe_id"] for item in query_hit["items"]], ["pipe_20261128_100000_001"])
+
+                with self.assertRaises(ValueError):
+                    controller.list_history(captures, status="invalid_status")
+
+                # Detail & image retrieval
+                detail = controller.get_history_detail(captures, "pipe_20261129_120000_002")
+                self.assertEqual(detail["pipe_id"], "pipe_20261129_120000_002")
+                self.assertTrue(detail["has_image"])
+                self.assertEqual(detail["result"]["status"], "fail")
+                self.assertEqual(len(detail["result"]["findings"]), 3)
+
+                img_bytes, meta = controller.get_history_image(captures, "pipe_20261129_120000_002")
+                self.assertEqual(img_bytes, b"PNG-B")
+                self.assertEqual(meta["width"], 100)
+
+                with self.assertRaises(FileNotFoundError):
+                    controller.get_history_image(captures, "pipe_20261129_130000_003")
+
+                # Path traversal must be rejected
+                for bad_id in ("../captures", "..", ".", "a/b", "a\\b", ""):
+                    with self.assertRaises(ValueError):
+                        controller.get_history_detail(captures, bad_id)
+                with self.assertRaises(FileNotFoundError):
+                    controller.get_history_detail(captures, "does_not_exist")
+
+                # Cache invalidates when unwrapped.png is later added
+                (captures / "pipe_20261129_130000_003" / "unwrapped.png").write_bytes(b"PNG-LATE")
+                refreshed = controller.list_history(captures, status="error")
+                self.assertTrue(refreshed["items"][0]["has_image"])

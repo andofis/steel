@@ -343,7 +343,7 @@ def main() -> int:
         return 0
 
     _log("控制台", f"正在启动本地 Web 控制台: http://127.0.0.1:{args.port}")
-    _log("控制台", f"流水线检测页面地址    : http://127.0.0.1:{args.port}/inspection.html")
+    _log("控制台", f"流水线检测直达地址    : http://127.0.0.1:{args.port}/?view=inspection")
     _log("控制台", f"推理服务地址          : {INFERENCE_URL}")
     cmd = [sys.executable, "-u", str(ROOT / "server.py"), "--port", str(args.port)]
     if args.no_browser:
