@@ -313,3 +313,25 @@ class PipeInspectionTest(unittest.TestCase):
                 (captures / "pipe_20261129_130000_003" / "unwrapped.png").write_bytes(b"PNG-LATE")
                 refreshed = controller.list_history(captures, status="error")
                 self.assertTrue(refreshed["items"][0]["has_image"])
+
+    def test_submit_accepts_in_memory_image_before_png_encoding(self):
+        import threading
+        import numpy as np
+
+        masks = [{"center": [x, y], "contours": [[[x - 2, y - 2], [x + 2, y - 2], [x + 2, y + 2]]],
+                  "area": 8, "score": 0.9} for x, y in [(10, 30), (47, 85), (30, 190), (82, 417)]]
+        source = {"width": 100, "height": 500, "pipe_id": "template-raw", "panorama_seam": {"cut_x": 12}}
+        sample = dict(source, pipe_id="sample-raw")
+        detection = {"width": 100, "height": 500, "backend": "cpu", "holes": masks, "elapsed_ms": 10}
+        raw_img = np.zeros((500, 100), dtype=np.uint8)
+        encode_done = threading.Event()
+        encode_done.set()
+        with tempfile.TemporaryDirectory() as temp, PipeInspection(Path(temp) / "index.json") as controller:
+            with patch("pipe_inspection.segment_panorama", return_value=detection) as segment:
+                controller.record_template("样管", b"png", source)
+                controller.set_enabled(True)
+                self.assertTrue(controller.submit(None, sample, image=raw_img, after_encode=encode_done))
+                controller.wait_done("sample-raw", timeout=15)
+                result = controller.wait_result("sample-raw", timeout=0)
+                self.assertEqual(result["status"], "pass")
+                self.assertIs(segment.call_args.kwargs.get("raw_image"), raw_img)

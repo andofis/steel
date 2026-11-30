@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
@@ -44,7 +44,11 @@ def _vertical_step_profile(image: np.ndarray) -> Tuple[np.ndarray, int]:
     height = int(image.shape[0])
     if height < 64:
         raise ValueError("图像高度过小，无法定位钢管端部")
-    profile = cv2.reduce(image, 1, cv2.REDUCE_SUM, dtype=cv2.CV_64F).ravel() / image.shape[1]
+    if image.dtype == np.uint8 and image.shape[1] <= 8_000_000:
+        row_sum = cv2.reduce(image, 1, cv2.REDUCE_SUM, dtype=cv2.CV_32S).ravel().astype(np.float64)
+    else:
+        row_sum = cv2.reduce(image, 1, cv2.REDUCE_SUM, dtype=cv2.CV_64F).ravel()
+    profile = row_sum / image.shape[1]
     win = min(64, max(16, height // 120))
     idx = np.arange(win, height - win)
     if idx.size < 32:
@@ -160,6 +164,7 @@ class TubeUnwrapBridge:
             raise ValueError("展开图切口模式必须为 auto 或 fixed")
         if len(self.config.get("cameras", [])) != 4:
             raise ValueError("拼接配方必须包含四台相机")
+        self._lut_cache: Dict[Tuple[int, float, float], np.ndarray] = {}
 
     def _apply_contrast(self, slot: int, image: np.ndarray) -> np.ndarray:
         settings = self.config.get("contrast_luts", {}).get(str(slot))
@@ -167,7 +172,11 @@ class TubeUnwrapBridge:
             return image
         offset = float(settings.get("offset", 0.0))
         gain = float(settings.get("gain", 1.0))
-        lut = np.clip(np.rint((np.arange(256, dtype=np.float64) - offset) * gain + offset), 0, 255).astype(np.uint8)
+        key = (slot, offset, gain)
+        lut = self._lut_cache.get(key)
+        if lut is None:
+            lut = np.clip(np.rint((np.arange(256, dtype=np.float64) - offset) * gain + offset), 0, 255).astype(np.uint8)
+            self._lut_cache[key] = lut
         return cv2.LUT(image, lut)
 
     @property
@@ -224,7 +233,7 @@ class TubeUnwrapBridge:
                 input_shapes=(),
             )
 
-        arrays: List[np.ndarray] = []
+        raw_arrays: List[np.ndarray] = []
         shapes: List[Tuple[int, int]] = []
         for slot in range(4):
             packet = packets[slot]
@@ -245,14 +254,48 @@ class TubeUnwrapBridge:
             )
             if not isinstance(data, bytes):
                 image = image.copy()
-            image = self._apply_contrast(slot, image)
-            arrays.append(image)
+            raw_arrays.append(image)
             shapes.append((int(packet.width), int(packet.height)))
+
+        def prepare_one(slot: int) -> Tuple[np.ndarray, Tuple[int, int]]:
+            img = self._apply_contrast(slot, raw_arrays[slot])
+            return img, _estimate_vertical_bounds(img)
 
         bounds_list: List[Tuple[int, int]] = []
         try:
-            for image in arrays:
-                bounds_list.append(_estimate_vertical_bounds(image))
+            executor = self.localization_executor
+            if executor is not None:
+                futures = {}
+                for slot in range(1, 4):
+                    try:
+                        futures[slot] = executor.submit(prepare_one, slot)
+                    except RuntimeError:
+                        break
+                try:
+                    prepared: List[Optional[Tuple[np.ndarray, Tuple[int, int]]]] = [None] * 4
+                    prepared[0] = prepare_one(0)
+                    for slot in range(1, 4):
+                        fut = futures.get(slot)
+                        if fut is not None:
+                            try:
+                                prepared[slot] = fut.result()
+                            except CancelledError:
+                                prepared[slot] = prepare_one(slot)
+                        else:
+                            prepared[slot] = prepare_one(slot)
+                finally:
+                    for fut in futures.values():
+                        if not fut.done():
+                            try:
+                                fut.exception()
+                            except CancelledError:
+                                pass
+                arrays = [item[0] for item in prepared]  # type: ignore[index]
+                bounds_list = [item[1] for item in prepared]  # type: ignore[index]
+            else:
+                arrays = [self._apply_contrast(slot, raw_arrays[slot]) for slot in range(4)]
+                for image in arrays:
+                    bounds_list.append(_estimate_vertical_bounds(image))
             bounds_list = _reconcile_vertical_bounds(arrays, bounds_list)
             recipe = self._build_recipe(arrays, bounds_list, output_size)
             result = TubeUnwrapper(recipe).process(arrays, localization_executor=self.localization_executor)

@@ -161,6 +161,22 @@ def _pick_image(docker: str) -> str | None:
     return None
 
 
+def _sync_inference_code(docker: str) -> None:
+    synced = []
+    for filename in ("app.py", "backends.py", "pipeline.py"):
+        local_file = ROOT / "inference_service" / filename
+        if not local_file.is_file():
+            continue
+        cp = _run(
+            [docker, "cp", str(local_file), f"{CONTAINER_NAME}:/service/inference_service/{filename}"],
+            timeout=15,
+        )
+        if cp.returncode == 0:
+            synced.append(filename)
+    if synced:
+        _log("推理服务", f"已同步最新推理代码至模型容器: {', '.join(synced)}")
+
+
 def ensure_inference_container() -> bool:
     # Fast path: inference service already healthy on port 8766.
     code, data = _http_json(f"{INFERENCE_URL}/health", timeout=2.0)
@@ -188,6 +204,7 @@ def ensure_inference_container() -> bool:
             _log("推理服务", f"容器 {CONTAINER_NAME} 已运行，正在等待健康检查通过...")
         else:
             _log("推理服务", f"检测到已有容器 {CONTAINER_NAME} (状态: {state})，正在启动...")
+            _sync_inference_code(docker)
             start = _run([docker, "start", CONTAINER_NAME], timeout=30)
             if start.returncode != 0:
                 _log("ERROR", f"启动容器 {CONTAINER_NAME} 失败: {start.stderr.strip() or start.stdout.strip()}")
@@ -212,14 +229,7 @@ def ensure_inference_container() -> bool:
         if create.returncode != 0:
             _log("ERROR", f"创建容器失败: {create.stderr.strip() or create.stdout.strip()}")
             return False
-        local_pipeline = ROOT / "inference_service" / "pipeline.py"
-        if local_pipeline.is_file():
-            cp = _run(
-                [docker, "cp", str(local_pipeline), f"{CONTAINER_NAME}:/service/inference_service/pipeline.py"],
-                timeout=15,
-            )
-            if cp.returncode == 0:
-                _log("推理服务", "已同步最新 pipeline.py 至模型容器。")
+        _sync_inference_code(docker)
         start = _run([docker, "start", CONTAINER_NAME], timeout=30)
         if start.returncode != 0:
             _log("ERROR", f"启动容器失败: {start.stderr.strip() or start.stdout.strip()}")

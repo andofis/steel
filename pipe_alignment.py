@@ -400,8 +400,8 @@ def _surface_holes(pipe, centers):
     return np.column_stack((centers, margins))
 
 
-def _surface_pose(template, sample, pngs, position, reliable):
-    from pipe_surface import register_surface
+def _surface_pose(template, sample, pngs, position, reliable, *, surface_context=None):
+    from pipe_surface import register_surface, register_surface_prepared
 
     # The coarse search can span scan warp, while acceptance uses position_pct.
     pose, _ = _fit(template, sample, max(.02, position), reliable)
@@ -409,7 +409,14 @@ def _surface_pose(template, sample, pngs, position, reliable):
         return None
     oriented = template.centers * pose.sign + [0, int(pose.flipped)]
     holes = (_surface_holes(template, oriented), _surface_holes(sample, sample.centers))
-    surface = register_surface(pngs, (template.cut, sample.cut), pose.flipped, holes, pose.shift)
+    if surface_context is not None:
+        ref_source, ref_cache_key, sample_image, sample_features = surface_context
+        surface = register_surface_prepared(
+            ref_source, template.cut, sample_image, sample_features,
+            pose.flipped, holes, pose.shift, ref_cache_key=ref_cache_key,
+        )
+    else:
+        surface = register_surface(pngs, (template.cut, sample.cut), pose.flipped, holes, pose.shift)
     if surface is None:
         return None
     displacements = [surface.displacement(point) for point in oriented]
@@ -418,7 +425,7 @@ def _surface_pose(template, sample, pngs, position, reliable):
     return pose, oriented + displacements, surface
 
 
-def inspect_pipe(template, sample, tolerances, *, surface_pngs=None):
+def inspect_pipe(template, sample, tolerances, *, surface_pngs=None, surface_context=None):
     """Return a JSON-ready inspection result with a pose and sample overlays.
 
     At least three openings and a majority of both patterns must support a unique
@@ -446,8 +453,9 @@ def inspect_pipe(template, sample, tolerances, *, surface_pngs=None):
         return _result('review', '孔洞数量不足，无法可靠对齐。')
     reliable = np.array([hole.score >= _MIN_ANCHOR_SCORE for hole in sample_pipe.holes])
     position = limits['position_pct'] / 100
-    corrected = (_surface_pose(template_pipe, sample_pipe, surface_pngs, position, reliable)
-                 if surface_pngs is not None else None)
+    corrected = (_surface_pose(template_pipe, sample_pipe, surface_pngs, position, reliable,
+                               surface_context=surface_context)
+                 if (surface_context is not None or surface_pngs is not None) else None)
     surface = None
     if corrected is None:
         pose, reason = _fit(template_pipe, sample_pipe, position, reliable)

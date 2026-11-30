@@ -95,6 +95,39 @@ def _restore_supported_runs(
             )[1:-1]
 
 
+def _sliding_extremum_1d(arr: np.ndarray, window: int, *, maximum: bool) -> np.ndarray:
+    """Exact Van Herk-Gil-Werman O(N) 1-D sliding min/max matching OpenCV BORDER_REPLICATE."""
+    n = arr.shape[0]
+    if window <= 1 or n <= 1:
+        return arr.copy()
+    pad = window // 2
+    padded = np.empty(n + 2 * pad, dtype=arr.dtype)
+    padded[:pad] = arr[0]
+    padded[pad:pad + n] = arr
+    padded[pad + n:] = arr[-1]
+    m = padded.shape[0]
+    rem = m % window
+    if rem:
+        full = np.empty(m + (window - rem), dtype=arr.dtype)
+        full[:m] = padded
+        full[m:] = padded[-1]
+    else:
+        full = padded
+    blocks = full.reshape(-1, window)
+    acc = np.maximum.accumulate if maximum else np.minimum.accumulate
+    prefix = acc(blocks, axis=1)
+    suffix = acc(blocks[:, ::-1], axis=1)[:, ::-1]
+    out_start = suffix.ravel()[:n]
+    out_end = prefix.ravel()[window - 1:window - 1 + n]
+    return np.maximum(out_start, out_end) if maximum else np.minimum(out_start, out_end)
+
+
+def _morph_open_1d(arr: np.ndarray, radius: int) -> np.ndarray:
+    window = 2 * radius + 1
+    eroded = _sliding_extremum_1d(arr, window, maximum=False)
+    return _sliding_extremum_1d(eroded, window, maximum=True)
+
+
 def _restore_outer_edge(
     points: np.ndarray, gradient: np.ndarray, persistent: np.ndarray, sign: int,
     persistent_floor: float, strength_floor: float,
@@ -117,9 +150,7 @@ def _restore_outer_edge(
         if len(points) <= 2 * radius or extent < jump:
             continue
         signed = points * sign
-        envelope = cv2.morphologyEx(
-            signed[None, :], cv2.MORPH_OPEN, np.ones((1, 2 * radius + 1), dtype=np.uint8),
-        ).ravel()
+        envelope = _morph_open_1d(signed, radius)
         # Both shoulders of the jump must lie on the imaged body.
         displaced = np.flatnonzero(signed[radius:-radius] - envelope[radius:-radius] >= jump) + radius
         if displaced.size == 0:
@@ -140,21 +171,29 @@ def _restore_outer_edge(
 
 
 def _side_boundary(
-    image: np.ndarray, rows: np.ndarray, x: int, span: int, sign: int, *, edge_gain: float = 1.0,
+    image: np.ndarray, rows: np.ndarray, x: int, span: int, sign: int, *,
+    edge_gain: float = 1.0, _side_cache: dict | None = None,
 ) -> np.ndarray:
     start = x - span
-    region = image[rows[0]-3:rows[-1]+4, start-3:x+span+4]
-    gradient = sign * _gradient(region, 1, 0)[3:-3, 3:-3]
-    # An interior mark can be stronger than the silhouette on individual rows.
-    # Find the outermost persistent edge first, then refine close to that edge.
-    persistent = gradient.astype(np.float32)
-    for _ in range(3):
-        cv2.blur(persistent, (1, 133), dst=persistent)
+    cache_key = (int(rows[0]), int(rows[-1]), int(x), int(span), int(sign))
+    cached = _side_cache.get(cache_key) if _side_cache is not None else None
+    if cached is not None:
+        gradient, persistent, row_max, row_cap = cached
+    else:
+        region = image[rows[0]-3:rows[-1]+4, start-3:x+span+4]
+        gradient = sign * _gradient(region, 1, 0)[3:-3, 3:-3]
+        # An interior mark can be stronger than the silhouette on individual rows.
+        # Find the outermost persistent edge first, then refine close to that edge.
+        persistent = gradient.astype(np.float32)
+        for _ in range(3):
+            cv2.blur(persistent, (1, 133), dst=persistent)
+        row_max = persistent.max(axis=1, keepdims=True)
+        row_cap = float(np.median(row_max)) * 1.25
+        if _side_cache is not None:
+            _side_cache[cache_key] = (gradient, persistent, row_max, row_cap)
     persistent_floor, strength_floor = 25 / edge_gain, 40 / edge_gain
     # Cap localized interior glare spikes so they cannot push the relative
     # threshold above a steady outer silhouette edge on those rows.
-    row_max = persistent.max(axis=1, keepdims=True)
-    row_cap = float(np.median(row_max)) * 1.25
     threshold = np.maximum(persistent_floor, np.minimum(row_max, row_cap) * 0.44)
     candidates = persistent >= threshold
     candidates[:, :2] = False
@@ -253,7 +292,10 @@ def _fit_projection_profile(
     return center, radius
 
 
-def locate_body(image: np.ndarray, calibration: CameraCalibration, *, edge_gain: float = 1.0) -> BodyGeometry:
+def locate_body(
+    image: np.ndarray, calibration: CameraCalibration, *,
+    edge_gain: float = 1.0, _side_cache: dict | None = None,
+) -> BodyGeometry:
     """Fit the side and end profiles. Raise ValueError if a profile is unreliable."""
     if image.ndim != 2 or image.dtype != np.uint8:
         raise ValueError("Tube localization requires a 2-D uint8 image")
@@ -267,8 +309,8 @@ def locate_body(image: np.ndarray, calibration: CameraCalibration, *, edge_gain:
         raise ValueError("Calibrated silhouette is too small for the configured search windows")
 
     rows = np.arange(yt + sy + 30, yb - sy - 30)
-    left = _side_boundary(image, rows, xl, sx, 1, edge_gain=edge_gain)
-    right = _side_boundary(image, rows, xr, sx, -1, edge_gain=edge_gain)
+    left = _side_boundary(image, rows, xl, sx, 1, edge_gain=edge_gain, _side_cache=_side_cache)
+    right = _side_boundary(image, rows, xr, sx, -1, edge_gain=edge_gain, _side_cache=_side_cache)
     widths = (right - left)[rows]
     if np.mean((0.8 * (xr - xl) <= widths) & (widths <= 1.2 * (xr - xl))) < 0.95:
         raise ValueError("Observed tube width is inconsistent with its calibration")
@@ -371,6 +413,14 @@ def _covers_end_footprint(body: BodyGeometry, ends: CameraCalibration, search_y:
             and min(float(body.right[top]), float(body.right[bottom])) >= ends.right - tol)
 
 
+def _window_can_cover_end_footprint(calibration: CameraCalibration, ends: CameraCalibration) -> bool:
+    """Fast exact bound: every point from _side_boundary stays in [x - sx, x + sx]."""
+    tol = max(14.0, 0.04 * (ends.right - ends.left))
+    xl, xr = round(calibration.left), round(calibration.right)
+    sx = calibration.search_x
+    return (xl - sx <= ends.left + tol) and (xr + sx >= ends.right - tol)
+
+
 def locate_body_with_fallback(
     image: np.ndarray, calibration: CameraCalibration,
 ) -> tuple[BodyGeometry, CameraCalibration]:
@@ -382,6 +432,7 @@ def locate_body_with_fallback(
     except ValueError as error:
         ends_error = str(error)
 
+    side_cache: dict = {}
     errors = []
     for edge_gain in (1.0, 2.0):
         for recenter in (False, True):
@@ -392,7 +443,9 @@ def locate_body_with_fallback(
                     # A strong stripe can yield two internal edges. A large width change
                     # requires independent support from the tube ends.
                     raise ValueError("Recentered tube width needs support from both ends")
-                body = locate_body(image, adjusted, edge_gain=edge_gain)
+                if ends is not None and not _window_can_cover_end_footprint(adjusted, ends):
+                    raise ValueError("Located side edges do not cover the tube end footprint")
+                body = locate_body(image, adjusted, edge_gain=edge_gain, _side_cache=side_cache)
                 if ends is not None and not _covers_end_footprint(body, ends, adjusted.search_y):
                     raise ValueError("Located side edges do not cover the tube end footprint")
                 return body, adjusted
@@ -405,7 +458,7 @@ def locate_body_with_fallback(
         # The ends establish the footprint before the fitter tries weaker side gradients.
         for edge_gain in (1.0, 2.0, 4.0):
             try:
-                return locate_body(image, ends, edge_gain=edge_gain), ends
+                return locate_body(image, ends, edge_gain=edge_gain, _side_cache=side_cache), ends
             except ValueError as error:
                 errors.append(str(error))
     raise ValueError(f"{errors[0]}; automatic side search failed: {errors[-1]}")

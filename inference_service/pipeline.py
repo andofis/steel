@@ -46,25 +46,35 @@ class PackedMask:
         return np.unpackbits(self.bits, count=rows * cols).reshape(self.shape)
 
 
+_INV_255 = np.float32(1 / 255)
+
+
+def fill_model_inputs(padded, windows, out):
+    """Fill a preallocated (N, 3, TILE, TILE) float32 buffer directly from horizontally wrapped image."""
+    for i, (x, y) in enumerate(windows):
+        np.multiply(padded[y:y + TILE, x:x + TILE], _INV_255, out=out[i, 0])
+        out[i, 1] = out[i, 0]
+        out[i, 2] = out[i, 0]
+    return out
+
+
 def model_inputs(canonical, windows):
-    chips = []
-    for x, y in windows:
-        rows = canonical[y:y + TILE]
-        chip = rows[:, x:x + TILE]
-        if chip.shape[1] < TILE:
-            chip = np.concatenate((chip, rows[:, :TILE - chip.shape[1]]), axis=1)
-        chips.append(chip)
-    gray = np.stack(chips)
-    inputs = np.empty((len(chips), 3, TILE, TILE), dtype=np.float32)
-    np.multiply(gray[:, None], np.float32(1 / 255), out=inputs)
-    return inputs
+    padded = cv2.copyMakeBorder(canonical, 0, 0, 0, TILE, cv2.BORDER_WRAP)
+    inputs = np.empty((len(windows), 3, TILE, TILE), dtype=np.float32)
+    return fill_model_inputs(padded, windows, inputs)
 
 
 def tile_masks(tile, boxes, scores, coefficients, prototypes):
-    anchors = np.flatnonzero(
-        (scores > CONFIDENCE) & (scores <= 1) & np.isfinite(boxes).all(axis=1)
-        & (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
+    cand = np.flatnonzero((scores > CONFIDENCE) & (scores <= 1))
+    if not cand.size:
+        return
+    cand_boxes = boxes[cand]
+    valid = (
+        np.isfinite(cand_boxes).all(axis=1)
+        & (cand_boxes[:, 2] > cand_boxes[:, 0])
+        & (cand_boxes[:, 3] > cand_boxes[:, 1])
     )
+    anchors = cand[valid]
     if not anchors.size:
         return
 
@@ -223,15 +233,37 @@ def _resolve_edge_masks(kept, found):
 
 def segment(image, cut_x, runner):
     height, width = image.shape
-    canonical = np.roll(image, cut_x, axis=1) if cut_x else image
-    if (width, height) != WORKING_SIZE:
+    if (width, height) == WORKING_SIZE:
+        padded = np.empty((WORK_HEIGHT, WORK_WIDTH + TILE), dtype=np.uint8)
+        if cut_x:
+            split = WORK_WIDTH - cut_x
+            padded[:, :cut_x] = image[:, split:]
+            padded[:, cut_x:WORK_WIDTH] = image[:, :split]
+        else:
+            padded[:, :WORK_WIDTH] = image
+        padded[:, WORK_WIDTH:] = padded[:, :TILE]
+    else:
+        canonical = np.roll(image, cut_x, axis=1) if cut_x else image
         canonical = cv2.resize(canonical, WORKING_SIZE, interpolation=cv2.INTER_AREA)
+        padded = cv2.copyMakeBorder(canonical, 0, 0, 0, TILE, cv2.BORDER_WRAP)
 
     found: dict[TileBox, PackedMask] = {}
     mask_bytes = 0
-    for offset in range(0, len(WINDOWS), runner.batch_size):
-        group = WINDOWS[offset:offset + runner.batch_size]
-        predictions = runner(model_inputs(canonical, group))
+    batches = [WINDOWS[offset:offset + runner.batch_size] for offset in range(0, len(WINDOWS), runner.batch_size)]
+    if hasattr(runner, "iter_batches"):
+        batch_iter = runner.iter_batches(padded, batches, fill_model_inputs)
+    else:
+        buf = np.empty((runner.batch_size, 3, TILE, TILE), dtype=np.float32)
+
+        def _serial_batches():
+            for group in batches:
+                batch_in = buf[:len(group)]
+                fill_model_inputs(padded, group, batch_in)
+                yield group, runner(batch_in)
+
+        batch_iter = _serial_batches()
+
+    for group, predictions in batch_iter:
         for tile, output in zip(group, zip(*predictions, strict=True), strict=True):
             for key, mask in tile_masks(tile, *output):
                 mask_bytes += mask.bits.nbytes

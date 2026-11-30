@@ -21,7 +21,7 @@ from pipe_inspection import PipeInspection, PipelineCoordinator
 
 try:
     import cv2 as _cv2
-    _cv2.setNumThreads(min(4, max(2, os.cpu_count() or 4)))
+    _cv2.setNumThreads(2)
 except Exception:
     pass
 

@@ -124,6 +124,43 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(len(contour), 4)
             self.assertTrue(all(0 <= x < 1536 and 0 <= y < 10000 for x, y in contour))
 
+    def test_iter_batches_runner_matches_serial_runner_exactly(self):
+        class IterFakeRunner(FakeRunner):
+            def iter_batches(self, padded, batches, fill_fn):
+                buf = np.empty((self.batch_size, 3, TILE, TILE), dtype=np.float32)
+                for group in batches:
+                    batch_in = buf[:len(group)]
+                    fill_fn(padded, group, batch_in)
+                    yield group, self(batch_in.copy())
+
+        width, height = WORKING_SIZE
+        canonical = np.zeros((height, width), dtype=np.uint8)
+        canonical[20:32, 108:126] = 255
+        rolled = np.roll(canonical, -117, axis=1)
+        with patch("inference_service.pipeline.WINDOWS", ((0, 0), (288, 0), (864, 0))):
+            serial_holes = segment(rolled, 117, FakeRunner())
+            iter_holes = segment(rolled, 117, IterFakeRunner())
+        self.assertEqual(serial_holes, iter_holes)
+
+    def test_raw_octet_stream_infer_matches_png_infer(self):
+        try:
+            from inference_service.app import infer
+        except ImportError:
+            self.skipTest("Starlette not installed in host venv")
+        width, height = WORKING_SIZE
+        image = np.zeros((height, width), dtype=np.uint8)
+        image[20:32, 108:126] = 255
+        ok, enc = cv2.imencode(".png", image)
+        self.assertTrue(ok)
+        with patch("inference_service.pipeline.WINDOWS", ((0, 0), (288, 0), (864, 0))):
+            png_res = infer(enc.tobytes(), "cpu", 0, FakeRunner(), media_type="image/png")
+            raw_res = infer(
+                image.tobytes(), "cpu", 0, FakeRunner(),
+                media_type="application/octet-stream", raw_dims=(width, height),
+            )
+        self.assertEqual(png_res["holes"], raw_res["holes"])
+        self.assertEqual((png_res["width"], png_res["height"]), (raw_res["width"], raw_res["height"]))
+
 
 @unittest.skipIf(TestClient is None, "Install inference service and HTTP test dependencies")
 class HTTPTests(unittest.TestCase):

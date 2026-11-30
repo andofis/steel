@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -186,11 +187,42 @@ def find_hole_groups(
     height: int,
     *,
     settings: HoleSettings = HoleSettings(),
+    executor: ThreadPoolExecutor | None = None,
 ) -> tuple[tuple[Hole, ...], tuple[tuple[Hole, ...], ...]]:
     """Keep other projections of the same hole for compositing only."""
+    n = len(frames)
+    if executor is not None and n > 1:
+        futures = {}
+        for index in range(1, n):
+            try:
+                futures[index] = executor.submit(_raw_contours, frames[index], geometries[index], settings)
+            except RuntimeError:
+                break
+        try:
+            per_camera = [None] * n
+            per_camera[0] = _raw_contours(frames[0], geometries[0], settings)
+            for index in range(1, n):
+                fut = futures.get(index)
+                if fut is not None:
+                    try:
+                        per_camera[index] = fut.result()
+                    except CancelledError:
+                        per_camera[index] = _raw_contours(frames[index], geometries[index], settings)
+                else:
+                    per_camera[index] = _raw_contours(frames[index], geometries[index], settings)
+        finally:
+            for fut in futures.values():
+                if not fut.done():
+                    try:
+                        fut.exception()
+                    except CancelledError:
+                        pass
+    else:
+        per_camera = [_raw_contours(frame, geometry, settings) for frame, geometry in zip(frames, geometries, strict=True)]
+
     candidates = []
-    for index, (frame, geometry) in enumerate(zip(frames, geometries, strict=True)):
-        for contour in _raw_contours(frame, geometry, settings):
+    for index, raw_contours in enumerate(per_camera):
+        for contour in raw_contours:
             points, quality = project_contour(index, contour)
             if not np.isfinite(quality) or quality < settings.minimum_quality:
                 continue

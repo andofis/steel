@@ -32,48 +32,62 @@ MAX_PIXELS = 32 * 1024 * 1024
 MAX_DIMENSION = 16384
 
 
-async def read_png(request):
+async def read_body(request):
     media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
-    if media_type != "image/png":
-        raise HTTPException(415, "Content-Type must be image/png")
+    if media_type not in ("image/png", "application/octet-stream"):
+        raise HTTPException(415, "Content-Type must be image/png or application/octet-stream")
     content_length = request.headers.get("content-length")
     if content_length is not None:
         if not re.fullmatch(r"[0-9]{1,20}", content_length):
             raise HTTPException(400, "Invalid Content-Length")
         if int(content_length) > MAX_BODY_BYTES:
-            raise HTTPException(413, "PNG body exceeds the upload limit")
+            raise HTTPException(413, "Upload body exceeds the upload limit")
 
     payload = bytearray()
     try:
         async with asyncio.timeout(30):
             async for chunk in request.stream():
                 if len(payload) + len(chunk) > MAX_BODY_BYTES:
-                    raise HTTPException(413, "PNG body exceeds the upload limit")
+                    raise HTTPException(413, "Upload body exceeds the upload limit")
                 payload.extend(chunk)
     except TimeoutError as exc:
-        raise HTTPException(408, "PNG upload timed out") from exc
+        raise HTTPException(408, "Image upload timed out") from exc
     except ClientDisconnect as exc:
-        raise HTTPException(400, "PNG upload interrupted") from exc
-    return payload
+        raise HTTPException(400, "Image upload interrupted") from exc
+    return media_type, payload
 
 
-def infer(payload, backend, cut_x, runner):
+def infer(payload, backend, cut_x, runner, *, media_type="image/png", raw_dims=None):
     start = perf_counter()
-    if len(payload) < 33 or not payload.startswith(PNG_HEADER):
-        raise HTTPException(400, "Body must be a valid PNG with an IHDR header")
-    width, height = struct.unpack_from(">II", payload, 16)
-    if max(width, height) > MAX_DIMENSION or width * height > MAX_PIXELS:
-        raise HTTPException(413, "PNG dimensions exceed the decode limit")
-    if min(width, height) < 2:
-        raise HTTPException(422, "PNG must be at least 2 pixels wide and high")
-    if not 0 <= cut_x < width:
-        raise HTTPException(422, f"cut_x must be between 0 and {width - 1}")
-    try:
-        image = cv2.imdecode(np.frombuffer(payload, np.uint8), cv2.IMREAD_GRAYSCALE)
-    except cv2.error as exc:
-        raise HTTPException(400, "PNG could not be decoded") from exc
-    if image is None or image.shape != (height, width):
-        raise HTTPException(400, "PNG could not be decoded")
+    if media_type == "application/octet-stream":
+        if raw_dims is None:
+            raise HTTPException(422, "Specify integer width and height for raw Mono8 payload")
+        width, height = raw_dims
+        if max(width, height) > MAX_DIMENSION or width * height > MAX_PIXELS:
+            raise HTTPException(413, "Image dimensions exceed the decode limit")
+        if min(width, height) < 2:
+            raise HTTPException(422, "Image must be at least 2 pixels wide and high")
+        if not 0 <= cut_x < width:
+            raise HTTPException(422, f"cut_x must be between 0 and {width - 1}")
+        if len(payload) != width * height:
+            raise HTTPException(400, "Raw Mono8 payload length does not match width * height")
+        image = np.frombuffer(payload, dtype=np.uint8).reshape(height, width)
+    else:
+        if len(payload) < 33 or not payload.startswith(PNG_HEADER):
+            raise HTTPException(400, "Body must be a valid PNG with an IHDR header")
+        width, height = struct.unpack_from(">II", payload, 16)
+        if max(width, height) > MAX_DIMENSION or width * height > MAX_PIXELS:
+            raise HTTPException(413, "PNG dimensions exceed the decode limit")
+        if min(width, height) < 2:
+            raise HTTPException(422, "PNG must be at least 2 pixels wide and high")
+        if not 0 <= cut_x < width:
+            raise HTTPException(422, f"cut_x must be between 0 and {width - 1}")
+        try:
+            image = cv2.imdecode(np.frombuffer(payload, np.uint8), cv2.IMREAD_GRAYSCALE)
+        except cv2.error as exc:
+            raise HTTPException(400, "PNG could not be decoded") from exc
+        if image is None or image.shape != (height, width):
+            raise HTTPException(400, "PNG could not be decoded")
     try:
         holes = segment(image, cut_x, runner)
     except MaskBudgetExceeded as exc:
@@ -165,9 +179,20 @@ def create_app(enabled=None, model_dir=None, *, load_runner=load_backend):
         if state.inflight.locked():
             raise HTTPException(503, "Inference service is busy", headers={"Retry-After": "1"})
         async with state.inflight:
-            payload = await read_png(request)
+            media_type, payload = await read_body(request)
+            raw_dims = None
+            if media_type == "application/octet-stream":
+                widths = params.getlist("width")
+                heights = params.getlist("height")
+                if (len(widths) != 1 or len(heights) != 1
+                        or not re.fullmatch(r"[0-9]{1,6}", widths[0])
+                        or not re.fullmatch(r"[0-9]{1,6}", heights[0])):
+                    raise HTTPException(422, "Specify integer width and height for raw Mono8 payload")
+                raw_dims = (int(widths[0]), int(heights[0]))
             response = await asyncio.get_running_loop().run_in_executor(
-                state.executor, infer, payload, backend, int(cuts[0]), state.runners[backend]
+                state.executor,
+                lambda: infer(payload, backend, int(cuts[0]), state.runners[backend],
+                              media_type=media_type, raw_dims=raw_dims),
             )
             return JSONResponse(response)
 

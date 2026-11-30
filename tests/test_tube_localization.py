@@ -298,3 +298,19 @@ class TubeLocalizationTest(unittest.TestCase):
 
                 self.assertEqual(result.status, "review")
                 self.assertIsNone(result.image)
+
+    def test_morph_open_1d_matches_opencv_bit_exactly(self):
+        import cv2
+        from tube_unwrap.geometry import _morph_open_1d
+
+        rng = np.random.default_rng(123)
+        for length in (301, 2048):
+            signal = rng.uniform(-50, 500, size=length).astype(np.float32)
+            for radius in (5, 150, max(300, length // 12)):
+                if length <= 2 * radius:
+                    continue
+                expected = cv2.morphologyEx(
+                    signal[None, :], cv2.MORPH_OPEN, np.ones((1, 2 * radius + 1), dtype=np.uint8),
+                ).ravel()
+                actual = _morph_open_1d(signal, radius)
+                np.testing.assert_array_equal(actual, expected)

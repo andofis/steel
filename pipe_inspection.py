@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
@@ -15,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -58,32 +59,134 @@ def _write_json(path: Path, value) -> None:
             scratch.unlink(missing_ok=True)
 
 
-def segment_panorama(url, png, backend, cut_x, width, height):
-    request = Request(
-        f"{url}/v1/segment?{urlencode({'backend': backend, 'cut_x': cut_x})}",
-        data=png,
-        headers={"Content-Type": "image/png", "Accept": "application/json"},
-    )
-    timeout = BACKEND_TIMEOUTS[backend]
-    try:
-        with urlopen(request, timeout=timeout) as response:
-            raw = response.read(8 * 1024 * 1024 + 1)
-    except HTTPError as exc:
-        status = exc.code
-        with exc:
-            raw_error = exc.read(4096)
+_HTTP_POOL_LOCK = threading.Lock()
+_HTTP_CONNS: dict[tuple[str, int], tuple[threading.Lock, list[http.client.HTTPConnection | None]]] = {}
+_RAW_UNSUPPORTED_URLS: set[str] = set()
+_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
+
+def _http_post_keepalive(url: str, path_with_query: str, body, content_type: str, timeout: float) -> tuple[int, bytes]:
+    parsed = urlsplit(url)
+    if parsed.scheme != "http" or not parsed.hostname:
+        full_url = f"{url.rstrip('/')}{path_with_query}"
+        data = bytes(body) if isinstance(body, memoryview) else body
+        request = Request(
+            full_url,
+            data=data,
+            headers={"Content-Type": content_type, "Accept": "application/json"},
+        )
         try:
-            error_body = json.loads(raw_error)
+            with urlopen(request, timeout=timeout) as response:
+                return response.status, response.read(_MAX_RESPONSE_BYTES + 1)
+        except HTTPError as exc:
+            with exc:
+                return exc.code, exc.read(4096)
+
+    host = parsed.hostname
+    port = parsed.port or 80
+    base_path = parsed.path.rstrip("/")
+    target = f"{base_path}{path_with_query}"
+    key = (host, port)
+    with _HTTP_POOL_LOCK:
+        entry = _HTTP_CONNS.get(key)
+        if entry is None:
+            entry = (threading.Lock(), [None])
+            _HTTP_CONNS[key] = entry
+    lock, slot = entry
+    headers = {
+        "Content-Type": content_type,
+        "Accept": "application/json",
+        "Connection": "keep-alive",
+    }
+    with lock:
+        for attempt in range(2):
+            conn = slot[0]
+            reused = conn is not None
+            try:
+                if conn is None:
+                    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+                    slot[0] = conn
+                else:
+                    conn.timeout = timeout
+                    if conn.sock is not None:
+                        conn.sock.settimeout(timeout)
+                conn.request("POST", target, body=body, headers=headers)
+                response = conn.getresponse()
+                status = response.status
+                raw = response.read(_MAX_RESPONSE_BYTES + 1 if status == 200 else 4096)
+                if response.will_close:
+                    conn.close()
+                    slot[0] = None
+                return status, raw
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine,
+                    http.client.CannotSendRequest, ConnectionResetError, BrokenPipeError):
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                slot[0] = None
+                if reused and attempt == 0:
+                    continue
+                raise
+            except (TimeoutError, OSError, http.client.HTTPException):
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                slot[0] = None
+                raise
+    raise OSError("HTTP request failed")
+
+
+def segment_panorama(url, png, backend, cut_x, width, height, *, raw_image=None):
+    timeout = BACKEND_TIMEOUTS[backend]
+    use_raw = (
+        raw_image is not None
+        and url not in _RAW_UNSUPPORTED_URLS
+        and getattr(raw_image, "ndim", 0) == 2
+        and getattr(raw_image, "shape", None) == (height, width)
+    )
+    try:
+        if use_raw:
+            import numpy as np
+
+            contig = np.ascontiguousarray(raw_image, dtype=np.uint8)
+            query = urlencode({"backend": backend, "cut_x": cut_x, "width": width, "height": height})
+            status, raw = _http_post_keepalive(
+                url, f"/v1/segment?{query}", memoryview(contig).cast("B"), "application/octet-stream", timeout,
+            )
+            if status == 415:
+                _RAW_UNSUPPORTED_URLS.add(url)
+                use_raw = False
+        if not use_raw:
+            payload_png = png
+            if payload_png is None and raw_image is not None:
+                from image_codec import encode_mono8_png
+                import numpy as np
+
+                contig = np.ascontiguousarray(raw_image, dtype=np.uint8)
+                payload_png = encode_mono8_png(width, height, memoryview(contig).cast("B"))
+            query = urlencode({"backend": backend, "cut_x": cut_x})
+            status, raw = _http_post_keepalive(
+                url, f"/v1/segment?{query}", payload_png, "image/png", timeout,
+            )
+    except TimeoutError as exc:
+        raise RuntimeError(f"推理服务在 {timeout} 秒内未返回结果，请检查服务日志") from exc
+    except (URLError, OSError, http.client.HTTPException) as exc:
+        raise RuntimeError(f"无法连接推理服务 {url}，{exc}") from exc
+
+    if status != 200:
+        try:
+            error_body = json.loads(raw)
             message = error_body.get("error") or error_body.get("detail")
         except (ValueError, AttributeError):
             message = None
-        raise RuntimeError(f"推理服务 HTTP {status}，{message or '请查看推理服务日志'}") from exc
-    except TimeoutError as exc:
-        raise RuntimeError(f"推理服务在 {timeout} 秒内未返回结果，请检查服务日志") from exc
-    except (URLError, OSError) as exc:
-        raise RuntimeError(f"无法连接推理服务 {url}，{exc}") from exc
+        raise RuntimeError(f"推理服务 HTTP {status}，{message or '请查看推理服务日志'}")
+
     try:
-        if len(raw) > 8 * 1024 * 1024:
+        if len(raw) > _MAX_RESPONSE_BYTES:
             raise ValueError("响应过大")
         result = json.loads(raw)
         if (result["width"], result["height"], result["backend"]) != (width, height, backend):
@@ -204,6 +307,7 @@ class PipeInspection:
         self.url = (url or os.environ.get("PIPE_INFERENCE_URL") or DEFAULT_URL).rstrip("/")
         self._condition = threading.Condition()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pipe-inspection")
+        self._surface_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pipe-surface-prep")
         self._running = 0
         self._closed = False
         self._recording = False
@@ -240,6 +344,7 @@ class PipeInspection:
             self._enabled = False
             self._condition.notify_all()
         self._executor.shutdown(wait=True)
+        self._surface_executor.shutdown(wait=True)
 
     def __enter__(self):
         return self
@@ -306,12 +411,16 @@ class PipeInspection:
             self._enabled = enabled
             return self.state()
 
-    def _segment(self, png, info, backend):
+    def _segment(self, png, info, backend, *, raw_image=None):
         if not info.get("width") or not info.get("height"):
             raise ValueError("当前展开图缺少尺寸，请重新采集合格样管")
         seam = info.get("panorama_seam") or {}
         cut_x = int(seam.get("cut_x") or 0) % info["width"]
-        result = segment_panorama(self.url, png, backend, cut_x, info["width"], info["height"])
+        if raw_image is not None:
+            result = segment_panorama(self.url, png, backend, cut_x, info["width"], info["height"],
+                                      raw_image=raw_image)
+        else:
+            result = segment_panorama(self.url, png, backend, cut_x, info["width"], info["height"])
         return dict(result, cut_x=cut_x, phase_calibration_id=info.get("phase_calibration_id"))
 
     def _template_image_path(self, template_id):
@@ -415,8 +524,8 @@ class PipeInspection:
                 self._recording = False
         return self.state()
 
-    def submit(self, png, info, archive: Path | None = None):
-        """Called by the capture worker with the same PNG served to the browser."""
+    def submit(self, png, info, archive: Path | None = None, *, image=None, after_encode=None):
+        """Called by the capture worker with the unwrapped image (or encoded PNG)."""
         pipe_id = info["pipe_id"]
         with self._condition:
             if not self._enabled or self._closed or pipe_id in self._results:
@@ -430,7 +539,7 @@ class PipeInspection:
             self._results[pipe_id] = result
             while len(self._results) > 32:
                 self._results.popitem(last=False)
-            if png is None:
+            if png is None and image is None:
                 result.update(status="error", reason=info.get("failure_reason") or "未生成可检测的展开图")
             elif template.get("phase_calibration_id") != info.get("phase_calibration_id"):
                 result.update(status="review", reason="模板与当前展开图的相位标定不同，请使用当前标定重新录入模板")
@@ -438,11 +547,22 @@ class PipeInspection:
                 result.update(status="review", reason="上一根钢管仍在检测，当前批次需要复核")
             else:
                 self._running += 1
-                self._executor.submit(self._inspect, png, info, archive, template, self._limits, dict(result))
+                self._executor.submit(
+                    self._inspect, png, info, archive, template, self._limits, dict(result),
+                    image=image, after_encode=after_encode,
+                )
                 return True
             self._archive_result(archive, result)
             self._condition.notify_all()
             return True
+
+    def wait_done(self, pipe_id, timeout=10.0) -> None:
+        """Wait until an active inspection finishes (lets heavy raw disk archiving avoid competing with GPU/CPU)."""
+        with self._condition:
+            self._condition.wait_for(
+                lambda: self._closed or pipe_id not in self._results or self._results[pipe_id]["status"] != "pending",
+                timeout,
+            )
 
     @staticmethod
     def _archive_result(archive, result):
@@ -452,23 +572,64 @@ class PipeInspection:
             except (OSError, ValueError, TypeError) as exc:
                 result["archive_error"] = str(exc)
 
-    def _inspect(self, png, info, archive, template, limits, result):
+    def _inspect(self, png, info, archive, template, limits, result, *, image=None, after_encode=None):
         started = time.perf_counter()
+        prep_future = None
         try:
             from pipe_alignment import inspect_pipe
 
-            detection = self._segment(png, info, result["backend"])
+            surface_enabled = bool(template.get("surface_image"))
+            ref_path = self._template_image_path(template["id"]) if surface_enabled else None
+            if surface_enabled and info.get("width") and info.get("height"):
+                seam = info.get("panorama_seam") or {}
+                sample_cut_x = int(seam.get("cut_x") or 0) % info["width"]
+                sample_source = image if image is not None else png
+                template_cut = int(template.get("cut_x") or 0)
+
+                def _prepare_surfaces():
+                    if after_encode is not None:
+                        after_encode.wait(timeout=0.35)
+                    from pipe_surface import get_reference_surface, prepare_sample_surface
+
+                    st = ref_path.stat()
+                    ref_cache_key = (template["id"], st.st_mtime_ns, st.st_size)
+                    sample_img, sample_tex = prepare_sample_surface(sample_source, sample_cut_x)
+                    # Pre-warm unflipped reference surface concurrently with GPU inference.
+                    get_reference_surface(ref_path.read_bytes, template_cut, False, cache_key=ref_cache_key)
+                    return ref_path.read_bytes, ref_cache_key, sample_img, sample_tex
+
+                try:
+                    prep_future = self._surface_executor.submit(_prepare_surfaces)
+                except RuntimeError:
+                    prep_future = None
+
+            detection = self._segment(png, info, result["backend"], raw_image=image)
             if template.get("model_id") and detection.get("model_id") != template["model_id"]:
                 raise RuntimeError("推理模型已变更，请重新录入模板")
             surface_pngs = None
-            if template.get("surface_image"):
-                reference = self._template_image_path(template["id"]).read_bytes()
-                surface_pngs = (reference, png)
-            result.update(inspect_pipe(template, detection, limits, surface_pngs=surface_pngs))
+            surface_context = None
+            if surface_enabled:
+                if prep_future is not None:
+                    surface_context = prep_future.result()
+                    prep_future = None
+                else:
+                    reference = ref_path.read_bytes()
+                    sample_source = image if image is not None else png
+                    surface_pngs = (reference, sample_source)
+            result.update(inspect_pipe(
+                template, detection, limits,
+                surface_pngs=surface_pngs, surface_context=surface_context,
+            ))
             result["inference_ms"] = detection.get("elapsed_ms")
             result["hole_count"] = len(detection["holes"])
         except Exception as exc:
             result.update(status="error", reason=str(exc), findings=[])
+        finally:
+            if prep_future is not None and not prep_future.done():
+                try:
+                    prep_future.exception()
+                except Exception:
+                    pass
         result["inspection_ms"] = round((time.perf_counter() - started) * 1000, 1)
         if info.get("last_frame_epoch") is not None:
             result["after_last_frame_ms"] = round((time.time() - info["last_frame_epoch"]) * 1000, 1)

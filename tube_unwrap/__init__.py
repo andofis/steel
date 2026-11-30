@@ -112,6 +112,38 @@ def _primary_spans(columns: np.ndarray, local: np.ndarray) -> tuple[tuple[slice,
                  for run in runs if run.size)
 
 
+def _run_parallel(executor: ThreadPoolExecutor | None, fn, count: int) -> list:
+    """Run fn(0..count-1) with calling thread taking 0 and executor taking 1..count-1, preserving index order."""
+    if executor is None or count <= 1:
+        return [fn(i) for i in range(count)]
+    futures = {}
+    for i in range(1, count):
+        try:
+            futures[i] = executor.submit(fn, i)
+        except RuntimeError:
+            break
+    try:
+        results = [None] * count
+        results[0] = fn(0)
+        for i in range(1, count):
+            fut = futures.get(i)
+            if fut is not None:
+                try:
+                    results[i] = fut.result()
+                except CancelledError:
+                    results[i] = fn(i)
+            else:
+                results[i] = fn(i)
+        return results
+    finally:
+        for fut in futures.values():
+            if not fut.done():
+                try:
+                    fut.exception()
+                except CancelledError:
+                    pass
+
+
 class TubeUnwrapper:
     """Process a group in camera order. Reuse the instance for subsequent groups."""
 
@@ -204,43 +236,22 @@ class TubeUnwrapper:
                 return failure(UnwrapStatus.INVALID_INPUT, f"Camera {index}: unexpected shape or pixel format")
             gray.append(frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
 
-        def locate_pair(start: int):
-            pair = []
-            for i in (start, start + 1):
-                try:
-                    pair.append(locate_body_with_fallback(gray[i], self.recipe.cameras[i]))
-                except ValueError as exc:
-                    raise ValueError(f"Camera {i + 1}: {exc}") from exc
-            return pair
+        def locate_one(i: int):
+            try:
+                return locate_body_with_fallback(gray[i], self.recipe.cameras[i])
+            except ValueError as exc:
+                raise ValueError(f"Camera {i + 1}: {exc}") from exc
 
-        # Only one additional worker per capture. In the console this borrows a
-        # drained preview worker; standalone callers can keep the serial path.
-        later = None
-        if localization_executor is not None:
-            try:
-                later = localization_executor.submit(locate_pair, 2)
-            except RuntimeError:  # Executor already shutting down; finish this capture serially.
-                pass
         try:
-            first = locate_pair(0)
-            try:
-                second = later.result() if later is not None else locate_pair(2)
-            except CancelledError:
-                second = locate_pair(2)
+            located = _run_parallel(localization_executor, locate_one, 4)
         except ValueError as exc:
             return failure(UnwrapStatus.REVIEW, str(exc))
-        finally:
-            if later is not None and not later.done():
-                # Drain the other pair even on an early failure before resuming live previews.
-                try:
-                    later.exception()
-                except CancelledError:
-                    pass
-        geometries, cameras = zip(*(first + second), strict=True)
+        geometries, cameras = zip(*located, strict=True)
 
         r = self.recipe
         projection = self
         phase_calibration_id = None
+        phases_updated = False
         profile = r.nominal_phase_calibration
         if profile is not None:
             # Evaluate projected silhouette width on the same central rows in every view.
@@ -251,8 +262,8 @@ class TubeUnwrapper:
             if all(low <= width <= high for width in widths):
                 cameras = tuple(replace(camera, phase=phase)
                                 for camera, phase in zip(cameras, profile.phases, strict=True))
-                projection = TubeUnwrapper(replace(r, cameras=cameras, nominal_phase_calibration=None))
                 phase_calibration_id = profile.id
+                phases_updated = True
         ref_w, ref_h = r.reference_grid
         aligned = estimate_ring_alignment(
             gray, geometries, cameras, r.cameras, ref_w, r.trim_px, r.max_view_deg,
@@ -262,8 +273,10 @@ class TubeUnwrapper:
                 replace(camera, phase=phase, perspective=aligned.perspective)
                 for camera, phase in zip(cameras, aligned.phases, strict=True)
             )
-            projection = TubeUnwrapper(replace(r, cameras=cameras, nominal_phase_calibration=None))
             phase_calibration_id = AUTO_RING_CALIBRATION_ID
+            phases_updated = True
+        if phases_updated:
+            projection = TubeUnwrapper(replace(r, cameras=cameras, nominal_phase_calibration=None))
 
         def project(camera_index: int, points: np.ndarray) -> tuple[np.ndarray, float]:
             return project_contour(points, geometries[camera_index], cameras[camera_index],
@@ -271,22 +284,31 @@ class TubeUnwrapper:
 
         # Group/clamp the few contours at calibrated coordinates, not at integer output rows.
         # Otherwise the last output pixel can admit a contour outside the calibrated pipe end.
-        holes, alternates = find_hole_groups(gray, geometries, project, ref_w, ref_h, settings=r.hole_settings)
+        holes, alternates = find_hole_groups(
+            gray, geometries, project, ref_w, ref_h,
+            settings=r.hole_settings, executor=localization_executor,
+        )
         if (r.width, r.height) != (ref_w, ref_h):
             sx, sy = r.output_scale
             holes = tuple(h.scaled(sx, sy) for h in holes)
             alternates = tuple(tuple(h.scaled(sx, sy) for h in group) for group in alternates)
-        strips = []
-        for i, (frame, body, camera, view) in enumerate(zip(gray, geometries, cameras, projection._views), 1):
+
+        def remap_one(i: int) -> np.ndarray:
+            frame, body, camera, view = gray[i], geometries[i], cameras[i], projection._views[i]
             strip = np.empty((r.height, view.columns.size), dtype=np.uint8)
             for start in range(0, r.height, 256):
                 rows = slice(start, start + 256)
                 map_x, map_y = source_coordinates(body, camera, view.ratio, projection._rows[rows], r.trim_px)
                 if (not 0 <= map_x.min() <= map_x.max() <= frame.shape[1]-1
                         or not 0 <= map_y.min() <= map_y.max() <= frame.shape[0]-1):
-                    return failure(UnwrapStatus.REVIEW, f"Camera {i}: estimated mapping falls outside image")
+                    raise ValueError(f"Camera {i + 1}: estimated mapping falls outside image")
                 cv2.remap(frame, map_x, map_y, cv2.INTER_LINEAR, dst=strip[rows])
-            strips.append(strip)
+            return strip
+
+        try:
+            strips = _run_parallel(localization_executor, remap_one, 4)
+        except ValueError as exc:
+            return failure(UnwrapStatus.REVIEW, str(exc))
         image, source = projection._assemble(strips, holes, alternates)
         valid = np.ones_like(image, dtype=bool)
         camera_bounds = tuple((c.left, c.right, c.top, c.bottom) for c in cameras)

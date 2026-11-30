@@ -8,6 +8,7 @@ camera operations behind a small service API so the browser UI remains simple.
 from __future__ import annotations
 
 import ctypes
+import inspect
 import json
 import math
 import os
@@ -445,7 +446,7 @@ class HikRobotService:
         self._unwrap_lock = threading.Lock()
         self._raw_archive_lock = threading.Lock()
         self.executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hik-save")
-        self.raw_save_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="hik-raw-save")
+        self.raw_save_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hik-raw-save")
         self.preview_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hik-preview")
         self.preview_pending = [False] * 4
         self.preview_times = [0.0] * 4
@@ -496,6 +497,12 @@ class HikRobotService:
         self.save_phase = "idle"
         self.save_started_at = 0.0
         self.output_sizes = OutputSizes()  # Also usable in capture-only installations.
+        try:
+            import cv2 as _cv2
+            if _cv2.getNumThreads() > 2:
+                _cv2.setNumThreads(2)
+        except Exception:
+            pass
         try:
             from tube_unwrap_bridge import TubeUnwrapBridge
             self.unwrap_bridge = TubeUnwrapBridge(localization_executor=self.preview_executor)
@@ -972,24 +979,23 @@ class HikRobotService:
         camera_timings: Dict[str, Any] = {}
         all_packet_times: List[float] = []
         raw_frames = session["frames"]
-        for slot in sorted(raw_frames):
+
+        def _assemble_slot(slot: int):
             packets = raw_frames[slot]
             if not packets:
-                camera_timings[CAMERA_NAMES[slot]] = {"frame_count": 0, "rows": 0}
-                continue
+                return slot, None, {"frame_count": 0, "rows": 0}, []
             packets.sort(key=lambda packet: packet.captured_at)
             packet_times = [packet.captured_at for packet in packets]
-            all_packet_times.extend(packet_times)
             total_height = sum(packet.height for packet in packets)
             if total_height <= 0:
                 packets.clear()
-                continue
+                return slot, None, None, packet_times
             first_packet = packets[0]
             last_frame_number = packets[-1].frame_number
             frame_count = len(packets)
             joined = b"".join(packet.data for packet in packets)
             packets.clear()
-            combined[slot] = FramePacket(
+            merged = FramePacket(
                 slot=slot,
                 width=first_packet.width,
                 height=total_height,
@@ -998,7 +1004,7 @@ class HikRobotService:
                 captured_at=first_packet.captured_at,
                 frame_number=last_frame_number,
             )
-            camera_timings[CAMERA_NAMES[slot]] = {
+            timing_info = {
                 "frame_count": frame_count,
                 "rows": total_height,
                 "first_frame_at": format_timeline_timestamp(packet_times[0]),
@@ -1006,7 +1012,44 @@ class HikRobotService:
                 "first_frame_epoch": round(packet_times[0], 3),
                 "last_frame_epoch": round(packet_times[-1], 3),
             }
-            self._log("INFO", "%s 拼接 %d 帧，整管高度 %d 行" % (CAMERA_NAMES[slot], frame_count, total_height))
+            return slot, merged, timing_info, packet_times
+
+        slots = sorted(raw_frames)
+        assembled_rows = []
+        if len(slots) > 1:
+            futures = {}
+            for slot in slots[1:]:
+                try:
+                    futures[slot] = self.raw_save_executor.submit(_assemble_slot, slot)
+                except RuntimeError:
+                    break
+            try:
+                assembled_rows.append(_assemble_slot(slots[0]))
+                for slot in slots[1:]:
+                    fut = futures.get(slot)
+                    assembled_rows.append(fut.result() if fut is not None else _assemble_slot(slot))
+            finally:
+                for fut in futures.values():
+                    if not fut.done():
+                        try:
+                            fut.exception()
+                        except Exception:
+                            pass
+        else:
+            assembled_rows = [_assemble_slot(slot) for slot in slots]
+
+        for slot, merged, timing_info, packet_times in assembled_rows:
+            all_packet_times.extend(packet_times)
+            if timing_info is not None:
+                camera_timings[CAMERA_NAMES[slot]] = timing_info
+            if merged is not None:
+                combined[slot] = merged
+                self._log(
+                    "INFO",
+                    "%s 拼接 %d 帧，整管高度 %d 行" % (
+                        CAMERA_NAMES[slot], timing_info["frame_count"], timing_info["rows"],
+                    ),
+                )
         assembly_completed = add_timeline_event(timeline, "assembly_completed")
         timeline["camera_timings"] = camera_timings
         last_frame_epoch = max(all_packet_times) if all_packet_times else None
@@ -1357,13 +1400,37 @@ class HikRobotService:
             "四路相机采集明细": camera_rows,
         }
 
-    def _notify_inspection(self, png, info: Dict[str, Any], folder: Path) -> None:
+    @staticmethod
+    def _callback_accepts_image(callback: Any) -> bool:
+        if callback is None:
+            return False
+        try:
+            params = inspect.signature(callback).parameters
+        except (TypeError, ValueError):
+            return False
+        return "image" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    def _notify_inspection(
+        self, png, info: Dict[str, Any], folder: Path, *, image=None, after_encode: Optional[threading.Event] = None,
+    ) -> bool:
         callback = self.on_panorama_ready
         if callback is not None:
             try:
-                callback(png, info, folder)
+                if image is not None and self._callback_accepts_image(callback):
+                    try:
+                        params = inspect.signature(callback).parameters
+                    except (TypeError, ValueError):
+                        params = {}
+                    if after_encode is not None and (
+                        "after_encode" in params
+                        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                    ):
+                        return bool(callback(png, info, folder, image=image, after_encode=after_encode))
+                    return bool(callback(png, info, folder, image=image))
+                return bool(callback(png, info, folder))
             except Exception as exc:
                 self._log("ERROR", "无法安排孔洞检测 %s: %s" % (info["pipe_id"], exc))
+        return False
 
     def _save_pipe(
         self,
@@ -1422,9 +1489,11 @@ class HikRobotService:
                 self.capture_history = self.capture_history[-200:]
         records: List[Dict[str, Any]] = []
         composite_record: Dict[str, Any] = {}
+        inspection_queued = False
         try:
             try:
                 bridge_result = None
+                early_notified = False
                 with self._unwrap_lock:
                     add_timeline_event(timeline, "preview_pause_requested")
                     with self._pause_preview_for_unwrap():
@@ -1438,11 +1507,9 @@ class HikRobotService:
                             raise RuntimeError("%s: %s" % (bridge_result.status, bridge_result.message))
                         unwrap_completed = add_timeline_event(timeline, "unwrap_completed")
                         timeline["durations_ms"]["unwrap_algorithm"] = round((time.perf_counter() - unwrap_started_perf) * 1000.0, 2)
-                    unwrapped_height, unwrapped_width = bridge_result.image.shape
+                    unwrapped_image = bridge_result.image
+                    unwrapped_height, unwrapped_width = unwrapped_image.shape
                     unwrapped_path = folder / "unwrapped.png"
-                    view = memoryview(bridge_result.image)
-                    png = encode_mono8_png(unwrapped_width, unwrapped_height,
-                                           view.cast("B") if view.c_contiguous else view.tobytes())
                     seam = getattr(bridge_result, "panorama_seam", None)
                     phase_calibration_id = getattr(bridge_result, "phase_calibration_id", None)
                     bridge_status = bridge_result.status
@@ -1451,8 +1518,48 @@ class HikRobotService:
                     bridge_hole_count = bridge_result.hole_count
                     bridge_bounds = bridge_result.bounds
                     bridge_input_shapes = bridge_result.input_shapes
-                    view.release()
                     bridge_result = None
+                    composite_record = {
+                        "file": "",
+                        "panorama_seam": asdict(seam) if seam is not None else None,
+                        "phase_calibration_id": phase_calibration_id,
+                        "width": unwrapped_width,
+                        "height": unwrapped_height,
+                        "angle_order": [0, 90, 180, 270],
+                        "algorithm": "tube_unwrap",
+                        "algorithm_version": "0.1.2",
+                        "status": bridge_status,
+                        "message": bridge_message,
+                        "elapsed_ms": round(bridge_elapsed_ms, 2),
+                        "hole_candidate_count": bridge_hole_count,
+                        "camera_bounds": bridge_bounds,
+                        "input_shapes": bridge_input_shapes,
+                    }
+                    inspect_info = dict(
+                        composite_record, pipe_id=pipe_id, last_frame_epoch=timeline.get("last_frame_epoch"),
+                        failure_reason=None if complete else "四路原图不完整，请复核采集",
+                    )
+                    view = memoryview(unwrapped_image)
+                    if not view.c_contiguous:
+                        view.release()
+                        unwrapped_image = unwrapped_image.copy()
+                        view = memoryview(unwrapped_image)
+                    png_done: Optional[threading.Event] = None
+                    if complete and self._callback_accepts_image(self.on_panorama_ready):
+                        # Start AI inference from the in-memory array before PNG compression,
+                        # and let heavy host CPU surface prep wait until PNG encoding finishes.
+                        png_done = threading.Event()
+                        inspection_queued = self._notify_inspection(
+                            None, inspect_info, folder, image=unwrapped_image, after_encode=png_done,
+                        )
+                        early_notified = True
+                    try:
+                        png = encode_mono8_png(unwrapped_width, unwrapped_height, view.cast("B"))
+                    finally:
+                        if png_done is not None:
+                            png_done.set()
+                        view.release()
+                        unwrapped_image = None
                 unwrapped_ready = add_timeline_event(timeline, "result_published")
                 timeline["durations_ms"]["result_ready_from_start"] = round(
                     (unwrapped_ready - float(timeline["acquisition_started_at"])) * 1000.0,
@@ -1461,26 +1568,8 @@ class HikRobotService:
                 if timeline.get("last_frame_epoch") is not None:
                     timeline["durations_ms"]["result_ready_after_last_frame"] = round(
                         (unwrapped_ready - timeline["last_frame_epoch"]) * 1000.0, 2)
-                composite_record = {
-                    "file": "",
-                    "panorama_seam": asdict(seam) if seam is not None else None,
-                    "phase_calibration_id": phase_calibration_id,
-                    "width": unwrapped_width,
-                    "height": unwrapped_height,
-                    "angle_order": [0, 90, 180, 270],
-                    "algorithm": "tube_unwrap",
-                    "algorithm_version": "0.1.2",
-                    "status": bridge_status,
-                    "message": bridge_message,
-                    "elapsed_ms": round(bridge_elapsed_ms, 2),
-                    "hole_candidate_count": bridge_hole_count,
-                    "camera_bounds": bridge_bounds,
-                    "input_shapes": bridge_input_shapes,
-                }
-                self._notify_inspection(png if complete else None, dict(
-                    composite_record, pipe_id=pipe_id, last_frame_epoch=timeline.get("last_frame_epoch"),
-                    failure_reason=None if complete else "四路原图不完整，请复核采集"
-                ), folder)
+                if not early_notified:
+                    inspection_queued = self._notify_inspection(png if complete else None, inspect_info, folder)
                 with self.result_condition:
                     # Work may overlap: a slow older capture must never replace a newer image.
                     if first_frame_epoch >= self._latest_capture_epoch:
@@ -1534,6 +1623,16 @@ class HikRobotService:
                 self._log("ERROR", "展开图生成失败: %s" % composite_error)
                 self._notify_inspection(None, {"pipe_id": pipe_id, "failure_reason":
                                                f"展开图生成失败，{composite_error}"}, folder)
+
+            if inspection_queued:
+                # Defer heavy 4x raw PNG compression until this pipe's inspection completes so it
+                # does not compete with TensorRT preprocessing and wall texture matching for CPU.
+                wait_done = getattr(getattr(self.on_panorama_ready, "__self__", None), "wait_done", None)
+                if callable(wait_done):
+                    try:
+                        wait_done(pipe_id, timeout=10.0)
+                    except Exception:
+                        pass
 
             with self.lock:
                 if self.save_pipe_id == pipe_id:

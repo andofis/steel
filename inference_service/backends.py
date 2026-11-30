@@ -81,14 +81,26 @@ class RtxRunner:
                     raise RuntimeError("Could not create the TensorRT-RTX execution context")
                 self.stream = self.cuda(driver.cuStreamCreate, 1)[0]  # CU_STREAM_NON_BLOCKING
                 self.resources.callback(self.cuda, driver.cuStreamDestroy, self.stream)
+                self.events = []
+                for _ in range(2):
+                    ev = self.cuda(driver.cuEventCreate, 2)[0]  # CU_EVENT_DISABLE_TIMING
+                    self.resources.callback(self.cuda, driver.cuEventDestroy, ev)
+                    self.events.append(ev)
                 self.set_shape((self.batch_size, 3, TILE, TILE))
+                self._last_shape = (self.batch_size, 3, TILE, TILE)
+                self.device_buffers = {}
+                self.host_slots = [{}, {}]
                 self.buffers = {}
                 for name in (INPUT, *OUTPUTS):
                     dtype = np.dtype(trt.nptype(self.engine.get_tensor_dtype(name)))
                     if dtype not in (np.float32, np.float16):
                         raise RuntimeError(f"Unexpected TensorRT-RTX data type for {name}: {dtype}")
                     size = self.tensor_shape(name)
-                    self.buffers[name] = self.allocate(name, dtype, size)
+                    device, slot0, slot1 = self.allocate(name, dtype, size)
+                    self.device_buffers[name] = device
+                    self.host_slots[0][name] = slot0
+                    self.host_slots[1][name] = slot1
+                    self.buffers[name] = (device, slot0[0], slot0[1])
         except BaseException:
             self.close()
             raise
@@ -111,6 +123,7 @@ class RtxRunner:
     def set_shape(self, shape):
         if not self.context.set_input_shape(INPUT, shape):
             raise RuntimeError(f"TensorRT-RTX rejected the input shape {shape}")
+        self._last_shape = shape
 
     def tensor_shape(self, name):
         shape = tuple(self.context.get_tensor_shape(name))
@@ -118,22 +131,28 @@ class RtxRunner:
             raise RuntimeError(f"Unresolved TensorRT-RTX shape for {name}: {shape}")
         return shape
 
+    def _alloc_host(self, dtype, byte_size):
+        host = self.cuda(self.driver.cuMemAllocHost, byte_size)[0]
+        self.resources.callback(self.cuda, self.driver.cuMemFreeHost, host)
+        memory = (ctypes.c_ubyte * byte_size).from_address(int(host))
+        array = np.frombuffer(memory, dtype=dtype)
+        return host, array
+
     def allocate(self, name, dtype, shape):
         size = int(np.prod(shape)) * dtype.itemsize
         device = self.cuda(self.driver.cuMemAlloc, size)[0]
         self.resources.callback(self.cuda, self.driver.cuMemFree, device)
-        host = self.cuda(self.driver.cuMemAllocHost, size)[0]
-        self.resources.callback(self.cuda, self.driver.cuMemFreeHost, host)
-        memory = (ctypes.c_ubyte * size).from_address(int(host))
-        array = np.frombuffer(memory, dtype=dtype)
+        slot0 = self._alloc_host(dtype, size)
+        slot1 = self._alloc_host(dtype, size)
         if not self.context.set_tensor_address(name, int(device)):
             raise RuntimeError(f"TensorRT-RTX rejected the device address for {name}")
-        return device, host, array
+        return device, slot0, slot1
 
     def __call__(self, inputs):
         cuda = self.driver
         with self.current_device():
-            self.set_shape(inputs.shape)
+            if inputs.shape != self._last_shape:
+                self.set_shape(inputs.shape)
             device, host, array = self.buffers[INPUT]
             np.copyto(array[:inputs.size].reshape(inputs.shape), inputs)
             self.cuda(cuda.cuMemcpyHtoDAsync, device, host, inputs.size * array.itemsize, self.stream)
@@ -150,6 +169,68 @@ class RtxRunner:
             finally:
                 self.cuda(cuda.cuStreamSynchronize, self.stream)
             return results
+
+    def iter_batches(self, padded, batches, fill_fn):
+        """Double-buffered host-pinned pipeline overlapping CPU input/output work with GPU execution."""
+        if not batches:
+            return
+        cuda = self.driver
+        with self.current_device():
+            def launch_slot(slot_idx, in_nbytes):
+                dev_in = self.device_buffers[INPUT]
+                host_in, _ = self.host_slots[slot_idx][INPUT]
+                self.cuda(cuda.cuMemcpyHtoDAsync, dev_in, host_in, in_nbytes, self.stream)
+                if not self.context.execute_async_v3(int(self.stream)):
+                    raise RuntimeError("TensorRT-RTX failed to execute the model")
+                views = []
+                for name in OUTPUTS:
+                    dev_out = self.device_buffers[name]
+                    host_out, host_arr = self.host_slots[slot_idx][name]
+                    out_shape = self.tensor_shape(name)
+                    view = host_arr[:int(np.prod(out_shape))].reshape(out_shape)
+                    self.cuda(cuda.cuMemcpyDtoHAsync, host_out, dev_out, view.nbytes, self.stream)
+                    views.append(view)
+                self.cuda(cuda.cuEventRecord, self.events[slot_idx], self.stream)
+                return views
+
+            try:
+                # Batch 0 -> slot 0
+                prev_slot = 0
+                prev_group = batches[0]
+                shape0 = (len(prev_group), 3, TILE, TILE)
+                _, host_arr0 = self.host_slots[0][INPUT]
+                in_view0 = host_arr0[:int(np.prod(shape0))].reshape(shape0)
+                fill_fn(padded, prev_group, in_view0)
+                if shape0 != self._last_shape:
+                    self.set_shape(shape0)
+                prev_views = launch_slot(0, in_view0.nbytes)
+
+                for idx in range(1, len(batches)):
+                    next_slot = 1 - prev_slot
+                    group = batches[idx]
+                    shape = (len(group), 3, TILE, TILE)
+                    _, host_arr = self.host_slots[next_slot][INPUT]
+                    in_view = host_arr[:int(np.prod(shape))].reshape(shape)
+                    # Fill next slot while GPU executes prev_slot.
+                    fill_fn(padded, group, in_view)
+                    prev_synced = False
+                    if shape != self._last_shape:
+                        # Ensure previous execution completes before changing context input shape.
+                        self.cuda(cuda.cuEventSynchronize, self.events[prev_slot])
+                        self.set_shape(shape)
+                        prev_synced = True
+                    next_views = launch_slot(next_slot, in_view.nbytes)
+                    if not prev_synced:
+                        self.cuda(cuda.cuEventSynchronize, self.events[prev_slot])
+                    yield prev_group, prev_views
+                    prev_slot = next_slot
+                    prev_group = group
+                    prev_views = next_views
+
+                self.cuda(cuda.cuEventSynchronize, self.events[prev_slot])
+                yield prev_group, prev_views
+            finally:
+                self.cuda(cuda.cuStreamSynchronize, self.stream)
 
     def close(self):
         try:
