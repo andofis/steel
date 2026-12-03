@@ -72,6 +72,38 @@ class InspectPipeTest(unittest.TestCase):
         self.assertEqual(result['status'], 'fail', result['reason'])
         self.assertEqual(Counter(row['kind'] for row in result['findings']), {'ok': 7, 'shifted': 1})
 
+    def test_surface_resists_transient_axial_wobble_away_from_hole(self):
+        # Reproduces pipe_20261203_200204_225 Hole 1: a brief +12 px circumferential
+        # pipe wobble ~380 px axially above a hole must not pull the hole's predicted
+        # reference center past tolerance when the wall flanking the hole is undisturbed.
+        width, height = 1152, 7500
+        rng = np.random.default_rng(20261203)
+        gray = cv2.GaussianBlur(rng.integers(20, 235, (height, width), dtype=np.uint8), (0, 0), 2.0)
+        hole_centers = [
+            (854 / width, 1224 / height),
+            (638 / width, 5672 / height),
+            (852 / width, 2844 / height),
+            (963 / width, 5615 / height),
+            (624 / width, 3965 / height),
+            (1003 / width, 3241 / height),
+        ]
+        template = pipe(hole_centers, width=width, height=height)
+        sample = pipe(hole_centers, width=width, height=height)
+        # Apply a localized +13 px circumferential wobble bump around y=820..990 (sigma=95 px),
+        # decaying to ~0 at the hole row y=1224 and below.
+        ys, xs = np.indices(gray.shape, dtype=np.float32)
+        wobble_x = 13.0 * np.exp(-0.5 * ((ys - 860.0) / 95.0) ** 2)
+        image = cv2.remap(gray, (xs - wobble_x) % width, ys, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+        # Keep hole 1 slightly offset by -2.5 px (realistic camera/edge noise well within 0.5% = 5.76 px).
+        sample['holes'][0]['center'][0] -= 2.5
+        for pt in sample['holes'][0]['contours'][0]:
+            pt[0] -= 2.5
+        pngs = tuple(cv2.imencode('.png', raw)[1].tobytes() for raw in (gray, image))
+
+        result = inspect_pipe(template, sample, {}, surface_pngs=pngs)
+        self.assertEqual(result['status'], 'pass', result)
+        self.assertGreater(result['alignment'].get('surface_anchors', 0), 30)
+
     def test_extra_at_the_pipe_end_requires_the_same_foreground_on_the_reference(self):
         width, height = 1152, 7500
         rng = np.random.default_rng(37)

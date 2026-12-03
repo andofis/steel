@@ -231,6 +231,17 @@ class HTTPTests(unittest.TestCase):
                 chunks = iter((self.png[:20], self.png[20:]))
                 self.assertEqual(client.post(path, content=chunks, headers=self.header).status_code, 413)
 
+    def test_warmup_endpoint_runs_lightweight_pass_and_validates_backend(self):
+        with TestClient(self.app) as client:
+            ok = client.post("/v1/warmup?backend=cpu")
+            self.assertEqual(ok.status_code, 200)
+            body = ok.json()
+            self.assertEqual(body["status"], "ok")
+            self.assertEqual(body["backend"], "cpu")
+            self.assertGreaterEqual(body["elapsed_ms"], 0)
+            self.assertEqual(client.post("/v1/warmup?backend=gpu").status_code, 503)
+            self.assertEqual(client.post("/v1/warmup?backend=unknown").status_code, 422)
+
 
 if __name__ == "__main__":
     unittest.main()

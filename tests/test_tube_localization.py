@@ -314,3 +314,43 @@ class TubeLocalizationTest(unittest.TestCase):
                 ).ravel()
                 actual = _morph_open_1d(signal, radius)
                 np.testing.assert_array_equal(actual, expected)
+
+    def test_vertical_bounds_detects_tube_end_past_985_percent_and_near_bottom_edge(self):
+        # Reproduces pipe_20261203_200006_969 (待复核) and pipe_20261203_200330_043
+        # (待复核：相对于模板少了一个孔): with height=4000, int(h*0.985)=3940 leaves a blind
+        # zone at the bottom, causing cameras whose true tube end lies at 3955..3972
+        # to miss the real end and jump to interior dark bands/holes.
+        height = 4000
+        tops = (505, 470, 505, 522)
+        bottoms = (3955, 3920, 3955, 3972)  # cam 0,2 past 98.5%; cam 3 also closer than search_y=75
+        self.frames = []
+        for slot, (top, bottom, (left, right)) in enumerate(zip(tops, bottoms, self.edges)):
+            frame = np.full((height, 1792), 45, dtype=np.uint8)
+            frame[top:bottom, left:right] = 135
+            # Interior dark mark inside [70%, 98.5%] that fools the search when the true end is excluded.
+            frame[3100:3180, left:right] = 75
+            self.frames.append(frame)
+
+        result = self.unwrap()
+
+        self.assertTrue(result.ok, result.message)
+        for slot, (expected_top, expected_bottom) in enumerate(zip(tops, bottoms)):
+            self.assertAlmostEqual(result.bounds[slot][2], expected_top, delta=15)
+            self.assertAlmostEqual(result.bounds[slot][3], expected_bottom, delta=15)
+
+    def test_reconciles_two_camera_vertical_bound_outliers_using_longer_peer_pair(self):
+        # Even when TWO cameras simultaneously suffer strong interior dark bands that beat
+        # their standalone end step, two agreeing same-height peers with a longer valid span
+        # rescue both outliers.
+        for slot in (0, 2):
+            left, right = self.edges[slot]
+            self.frames[slot].fill(105)
+            self.frames[slot][210:1700, left:right] = 135
+            self.frames[slot][1420:1500, left:right] = 5  # huge downward step at y=1420
+
+        result = self.unwrap()
+
+        self.assertTrue(result.ok, result.message)
+        for slot in range(4):
+            self.assertAlmostEqual(result.bounds[slot][2], 210, delta=15)
+            self.assertAlmostEqual(result.bounds[slot][3], 1700, delta=15)

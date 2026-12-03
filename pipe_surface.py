@@ -165,7 +165,9 @@ class SurfaceRegistration:
         """Predict the displacement from nearby wall patches, in normalized coordinates."""
         offsets = self.matches[:, :2] - point * _GRID
         offsets[:, 0] = _wrap(offsets[:, 0], _WIDTH)
-        offsets /= [65, 230]
+        # Keep circumferential locality inside a single camera sector while tightening axial
+        # bandwidth so brief pipe rocking away from the opening cannot bias its local fit.
+        offsets /= [90, 145]
         distance = np.sum(offsets**2, axis=1)
         near = distance < 9
         if near.sum() < 6 or not np.any(distance < 4):

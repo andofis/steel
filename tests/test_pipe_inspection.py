@@ -335,3 +335,139 @@ class PipeInspectionTest(unittest.TestCase):
                 result = controller.wait_result("sample-raw", timeout=0)
                 self.assertEqual(result["status"], "pass")
                 self.assertIs(segment.call_args.kwargs.get("raw_image"), raw_img)
+
+    def test_http_post_keepalive_retries_on_connection_aborted_and_stale_server_close(self):
+        import socket
+        import threading
+        import time
+        from pipe_inspection import _HTTP_CONNS, _http_post_keepalive
+
+        # Part A: Reused keep-alive connection raising ConnectionAbortedError ([WinError 10053])
+        # must be closed and retried on a fresh connection instead of failing the pipe.
+        calls = []
+
+        class FlakyConn:
+            def __init__(self, host, port, timeout=None):
+                self.host, self.port, self.timeout = host, port, timeout
+                self.sock = None
+
+            def connect(self):
+                self.sock = None
+
+            def request(self, method, target, body=None, headers=None):
+                calls.append((method, target, len(calls)))
+                if len(calls) == 2:
+                    raise ConnectionAbortedError(10053, "Software caused connection abort")
+
+            def getresponse(self):
+                class Resp:
+                    status = 200
+                    will_close = False
+
+                    def read(self, _limit=-1):
+                        return b'{"ok":true}'
+
+                return Resp()
+
+            def close(self):
+                pass
+
+        key = ("127.0.0.1", 19876)
+        _HTTP_CONNS.pop(key, None)
+        try:
+            with patch("pipe_inspection.http.client.HTTPConnection", FlakyConn):
+                st1, raw1 = _http_post_keepalive("http://127.0.0.1:19876", "/v1/segment", b"abc", "image/png", 5.0)
+                st2, raw2 = _http_post_keepalive("http://127.0.0.1:19876", "/v1/segment", b"def", "image/png", 5.0)
+            self.assertEqual((st1, raw1), (200, b'{"ok":true}'))
+            self.assertEqual((st2, raw2), (200, b'{"ok":true}'))
+            self.assertEqual(len(calls), 3)  # req1 + failed reused req2 + retried fresh req2
+        finally:
+            _HTTP_CONNS.pop(key, None)
+
+        # Part B: Real loopback server closing keep-alive sockets after each response with large body.
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(8)
+        stop = threading.Event()
+
+        def serve():
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                try:
+                    conn.settimeout(2.0)
+                    buf = b""
+                    while b"\r\n\r\n" not in buf:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    hdr, _, rest = buf.partition(b"\r\n\r\n")
+                    cl = 0
+                    for line in hdr.split(b"\r\n"):
+                        if line.lower().startswith(b"content-length:"):
+                            cl = int(line.split(b":", 1)[1].strip())
+                    received = len(rest)
+                    while received < cl:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        received += len(chunk)
+                    body = b'{"ok":true}'
+                    conn.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: keep-alive\r\n\r\n".encode()
+                        + body
+                    )
+                    time.sleep(0.01)
+                finally:
+                    conn.close()
+
+        th = threading.Thread(target=serve, daemon=True)
+        th.start()
+        real_key = ("127.0.0.1", port)
+        _HTTP_CONNS.pop(real_key, None)
+        payload = bytes(1024 * 1024)
+        try:
+            for _ in range(8):
+                status, raw = _http_post_keepalive(
+                    f"http://127.0.0.1:{port}", "/v1/segment", payload, "application/octet-stream", 5.0
+                )
+                self.assertEqual((status, raw), (200, b'{"ok":true}'))
+                time.sleep(0.03)  # Let server close the idle keep-alive socket before next call
+        finally:
+            stop.set()
+            srv.close()
+            th.join(timeout=2.0)
+            entry = _HTTP_CONNS.pop(real_key, None)
+            if entry is not None and entry[1][0] is not None:
+                entry[1][0].close()
+
+    def test_prewarm_calls_warmup_endpoint_and_handles_unsupported_silently(self):
+        import threading
+
+        hole = {"center": [15, 25], "contours": [[[14, 24], [16, 24], [16, 26]]], "area": 2, "score": 0.92}
+        detection = {"width": 100, "height": 500, "backend": "tensorrt", "holes": [hole], "elapsed_ms": 4}
+        called = threading.Event()
+        paths = []
+
+        def fake_post(url, path, body, ctype, timeout):
+            paths.append(path)
+            called.set()
+            return 200, b'{"status":"ok"}'
+
+        with tempfile.TemporaryDirectory() as temp, PipeInspection(Path(temp) / "index.json", url="http://127.0.0.1:19877") as controller:
+            controller.configure(backend="tensorrt")
+            with patch("pipe_inspection.segment_panorama", return_value=detection):
+                controller.record_template("样管", b"png", {"width": 100, "height": 500, "pipe_id": "p1"})
+            controller.set_enabled(True)
+            with patch("pipe_inspection._http_post_keepalive", side_effect=fake_post):
+                controller.prewarm()
+                self.assertTrue(called.wait(timeout=3.0))
+            self.assertEqual(paths, ["/v1/warmup?backend=tensorrt"])

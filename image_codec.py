@@ -57,15 +57,16 @@ def encode_mono8_png(width: int, height: int, pixels: bytes | memoryview) -> byt
     return signature + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", compressed) + _png_chunk(b"IEND", b"")
 
 
-def write_encoded_png(path: Path, payload: bytes) -> None:
-    """Publish only a complete, flushed file (including on non-ASCII paths)."""
+def write_encoded_png(path: Path, payload: bytes, *, sync: bool = False) -> None:
+    """Publish only a complete file via atomic rename (including on non-ASCII paths)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_suffix(path.suffix + ".tmp")
     try:
         with open(temp_path, "wb") as handle:
             handle.write(payload)
             handle.flush()
-            os.fsync(handle.fileno())
+            if sync:
+                os.fsync(handle.fileno())
         os.replace(str(temp_path), str(path))
     except OSError:
         try:

@@ -19,7 +19,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from .backends import BACKENDS, load_backend
-from .pipeline import MaskBudgetExceeded, segment
+from .pipeline import TILE, MaskBudgetExceeded, segment
 
 LOG = logging.getLogger(__name__)
 DEFAULT_MODEL_DIR = (
@@ -36,12 +36,47 @@ async def read_body(request):
     media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
     if media_type not in ("image/png", "application/octet-stream"):
         raise HTTPException(415, "Content-Type must be image/png or application/octet-stream")
+    expected_length = None
     content_length = request.headers.get("content-length")
     if content_length is not None:
         if not re.fullmatch(r"[0-9]{1,20}", content_length):
             raise HTTPException(400, "Invalid Content-Length")
-        if int(content_length) > MAX_BODY_BYTES:
+        expected_length = int(content_length)
+        if expected_length > MAX_BODY_BYTES:
             raise HTTPException(413, "Upload body exceeds the upload limit")
+
+    if expected_length and expected_length > 0:
+        payload = bytearray(expected_length)
+        view = memoryview(payload)
+        offset = 0
+        overflow = False
+        try:
+            async with asyncio.timeout(30):
+                async for chunk in request.stream():
+                    n = len(chunk)
+                    if not n:
+                        continue
+                    if not overflow and offset + n <= expected_length:
+                        view[offset:offset + n] = chunk
+                        offset += n
+                    else:
+                        if not overflow:
+                            view.release()
+                            del payload[offset:]
+                            overflow = True
+                        if len(payload) + n > MAX_BODY_BYTES:
+                            raise HTTPException(413, "Upload body exceeds the upload limit")
+                        payload.extend(chunk)
+        except TimeoutError as exc:
+            raise HTTPException(408, "Image upload timed out") from exc
+        except ClientDisconnect as exc:
+            raise HTTPException(400, "Image upload interrupted") from exc
+        finally:
+            if not overflow:
+                view.release()
+        if not overflow and offset < expected_length:
+            del payload[offset:]
+        return media_type, payload
 
     payload = bytearray()
     try:
@@ -126,6 +161,7 @@ def create_app(enabled=None, model_dir=None, *, load_runner=load_backend):
         app.state.statuses = statuses
         app.state.executor = executor
         app.state.inflight = asyncio.Lock()
+        app.state.warmup_running = False
 
         def close_runners():
             for name, runner in runners.items():
@@ -196,11 +232,46 @@ def create_app(enabled=None, model_dir=None, *, load_runner=load_backend):
             )
             return JSONResponse(response)
 
+    async def warmup_route(request):
+        params = request.query_params
+        backends = params.getlist("backend")
+        if len(backends) != 1 or backends[0] not in BACKENDS:
+            raise HTTPException(422, "Specify one backend: cpu, gpu, or tensorrt")
+        backend = backends[0]
+        state = request.app.state
+        if backend not in state.runners:
+            raise HTTPException(503, f"{backend} unavailable: {state.statuses[backend]['detail']}")
+        if state.inflight.locked() or state.warmup_running:
+            return JSONResponse({"status": "busy", "backend": backend})
+        state.warmup_running = True
+        started = perf_counter()
+        try:
+            runner = state.runners[backend]
+            batch = max(1, int(getattr(runner, "batch_size", 1)))
+            await asyncio.get_running_loop().run_in_executor(
+                state.executor,
+                lambda: runner(np.zeros((batch, 3, TILE, TILE), dtype=np.float32)),
+            )
+        except Exception as exc:
+            LOG.warning("%s warmup failed: %s", backend, exc)
+            raise HTTPException(500, f"{backend} warmup failed: {exc}") from exc
+        finally:
+            state.warmup_running = False
+        return JSONResponse({
+            "status": "ok",
+            "backend": backend,
+            "elapsed_ms": round((perf_counter() - started) * 1000, 2),
+        })
+
     async def http_error(_request, exc):
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
 
     return Starlette(
-        routes=[Route("/health", health), Route("/v1/segment", segment_route, methods=["POST"])],
+        routes=[
+            Route("/health", health),
+            Route("/v1/segment", segment_route, methods=["POST"]),
+            Route("/v1/warmup", warmup_route, methods=["POST"]),
+        ],
         lifespan=lifespan,
         exception_handlers={HTTPException: http_error},
     )

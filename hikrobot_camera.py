@@ -438,6 +438,7 @@ class CameraWorker:
 class HikRobotService:
     def __init__(self) -> None:
         self.on_panorama_ready = None
+        self.on_pipe_leaving = None
         self.lock = threading.RLock()
         self.preview_lock = threading.Lock()
         self.preview_condition = threading.Condition()
@@ -903,6 +904,12 @@ class HikRobotService:
                         if session["inactive_since"] is None:
                             session["inactive_since"] = now
                             add_timeline_event(session["timeline"], "line_inactive", now)
+                            callback = self.on_pipe_leaving
+                            if callable(callback):
+                                try:
+                                    callback()
+                                except Exception:
+                                    pass
                         no_signal = float(cfg.get("no_signal_ms", 80)) / 1000.0
                         tail = float(cfg.get("tail_delay_ms", 430)) / 1000.0
                         if now - session["inactive_since"] >= no_signal + tail:

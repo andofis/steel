@@ -7,6 +7,8 @@ import json
 import math
 import os
 import re
+import select
+import socket
 import threading
 import time
 import uuid
@@ -60,9 +62,35 @@ def _write_json(path: Path, value) -> None:
 
 
 _HTTP_POOL_LOCK = threading.Lock()
-_HTTP_CONNS: dict[tuple[str, int], tuple[threading.Lock, list[http.client.HTTPConnection | None]]] = {}
+_HTTP_CONNS: dict[tuple[str, int], tuple[threading.Lock, list]] = {}
+_HTTP_KEEPALIVE_MAX_IDLE = 3.5
 _RAW_UNSUPPORTED_URLS: set[str] = set()
+_WARMUP_UNSUPPORTED_URLS: set[str] = set()
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
+
+def _close_conn(conn: http.client.HTTPConnection | None) -> None:
+    if conn is not None:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def _is_connection_stale(conn: http.client.HTTPConnection | None, last_used: float) -> bool:
+    if conn is None:
+        return True
+    if time.monotonic() - last_used >= _HTTP_KEEPALIVE_MAX_IDLE:
+        return True
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        try:
+            readable, _, _ = select.select([sock], [], [], 0.0)
+            if readable:
+                return True
+        except (OSError, ValueError, TypeError):
+            return True
+    return False
 
 
 def _http_post_keepalive(url: str, path_with_query: str, body, content_type: str, timeout: float) -> tuple[int, bytes]:
@@ -90,7 +118,7 @@ def _http_post_keepalive(url: str, path_with_query: str, body, content_type: str
     with _HTTP_POOL_LOCK:
         entry = _HTTP_CONNS.get(key)
         if entry is None:
-            entry = (threading.Lock(), [None])
+            entry = (threading.Lock(), [None, 0.0])
             _HTTP_CONNS[key] = entry
     lock, slot = entry
     headers = {
@@ -100,42 +128,49 @@ def _http_post_keepalive(url: str, path_with_query: str, body, content_type: str
     }
     with lock:
         for attempt in range(2):
-            conn = slot[0]
+            conn, last_used = slot[0], slot[1]
+            if conn is not None and _is_connection_stale(conn, last_used):
+                _close_conn(conn)
+                conn = None
+                slot[0] = None
+                slot[1] = 0.0
             reused = conn is not None
             try:
                 if conn is None:
                     conn = http.client.HTTPConnection(host, port, timeout=timeout)
+                    conn.connect()
+                    if getattr(conn, "sock", None) is not None:
+                        try:
+                            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        except OSError:
+                            pass
                     slot[0] = conn
                 else:
                     conn.timeout = timeout
-                    if conn.sock is not None:
+                    if getattr(conn, "sock", None) is not None:
                         conn.sock.settimeout(timeout)
                 conn.request("POST", target, body=body, headers=headers)
                 response = conn.getresponse()
                 status = response.status
                 raw = response.read(_MAX_RESPONSE_BYTES + 1 if status == 200 else 4096)
                 if response.will_close:
-                    conn.close()
+                    _close_conn(conn)
                     slot[0] = None
+                    slot[1] = 0.0
+                else:
+                    slot[1] = time.monotonic()
                 return status, raw
-            except (http.client.RemoteDisconnected, http.client.BadStatusLine,
-                    http.client.CannotSendRequest, ConnectionResetError, BrokenPipeError):
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except OSError:
-                        pass
+            except (http.client.HTTPException, ConnectionError):
+                _close_conn(conn)
                 slot[0] = None
+                slot[1] = 0.0
                 if reused and attempt == 0:
                     continue
                 raise
-            except (TimeoutError, OSError, http.client.HTTPException):
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except OSError:
-                        pass
+            except (TimeoutError, OSError):
+                _close_conn(conn)
                 slot[0] = None
+                slot[1] = 0.0
                 raise
     raise OSError("HTTP request failed")
 
@@ -308,6 +343,8 @@ class PipeInspection:
         self._condition = threading.Condition()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pipe-inspection")
         self._surface_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pipe-surface-prep")
+        self._prewarm_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pipe-prewarm")
+        self._last_prewarm = 0.0
         self._running = 0
         self._closed = False
         self._recording = False
@@ -345,6 +382,7 @@ class PipeInspection:
             self._condition.notify_all()
         self._executor.shutdown(wait=True)
         self._surface_executor.shutdown(wait=True)
+        self._prewarm_executor.shutdown(wait=False)
 
     def __enter__(self):
         return self
@@ -556,6 +594,36 @@ class PipeInspection:
             self._condition.notify_all()
             return True
 
+    def prewarm(self) -> None:
+        """Asynchronously wake the GPU inference container and warm the keep-alive connection."""
+        with self._condition:
+            if not self._enabled or self._closed or self._backend not in ("tensorrt", "gpu"):
+                return
+            now = time.monotonic()
+            if now - self._last_prewarm < 2.0:
+                return
+            self._last_prewarm = now
+            backend = self._backend
+            url = self.url
+        if url in _WARMUP_UNSUPPORTED_URLS:
+            return
+        try:
+            self._prewarm_executor.submit(self._run_prewarm, url, backend)
+        except RuntimeError:
+            pass
+
+    @staticmethod
+    def _run_prewarm(url: str, backend: str) -> None:
+        try:
+            query = urlencode({"backend": backend})
+            status, _ = _http_post_keepalive(
+                url, f"/v1/warmup?{query}", b"", "application/octet-stream", 2.0,
+            )
+            if status == 404:
+                _WARMUP_UNSUPPORTED_URLS.add(url)
+        except Exception:
+            pass
+
     def wait_done(self, pipe_id, timeout=10.0) -> None:
         """Wait until an active inspection finishes (lets heavy raw disk archiving avoid competing with GPU/CPU)."""
         with self._condition:
@@ -625,7 +693,7 @@ class PipeInspection:
         except Exception as exc:
             result.update(status="error", reason=str(exc), findings=[])
         finally:
-            if prep_future is not None and not prep_future.done():
+            if prep_future is not None and not prep_future.done() and not prep_future.cancel():
                 try:
                     prep_future.exception()
                 except Exception:

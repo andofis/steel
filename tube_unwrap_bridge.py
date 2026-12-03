@@ -39,6 +39,9 @@ class BridgeResult:
         return self.status == UnwrapStatus.OK.value and self.image is not None
 
 
+_MIN_EDGE_WINDOW = 20
+
+
 def _vertical_step_profile(image: np.ndarray) -> Tuple[np.ndarray, int]:
     """Return signed persistent vertical step response (bright tube on darker background)."""
     height = int(image.shape[0])
@@ -58,7 +61,25 @@ def _vertical_step_profile(image: np.ndarray) -> Tuple[np.ndarray, int]:
     after = (cumsum[idx + win] - cumsum[idx]) / win
     step = np.zeros(height, dtype=np.float64)
     step[idx] = after - before
+    # Taper the exterior half-window near the frame borders so a tube ending within
+    # [min_edge, win) rows of the top or bottom border still produces a full step peak.
+    min_edge = min(win, _MIN_EDGE_WINDOW)
+    if min_edge < win:
+        top_edge = np.arange(min_edge, win)
+        step[top_edge] = (cumsum[top_edge + win] - cumsum[top_edge]) / win - cumsum[top_edge] / top_edge
+        bot_edge = np.arange(height - win, height - min_edge)
+        rem = height - bot_edge
+        step[bot_edge] = (cumsum[height] - cumsum[bot_edge]) / rem - (cumsum[bot_edge] - cumsum[bot_edge - win]) / win
     return step, win
+
+
+def _vertical_search_limits(height: int, win: int) -> Tuple[int, int, int, int]:
+    min_edge = min(win, _MIN_EDGE_WINDOW)
+    top_start = max(min_edge, int(height * 0.03))
+    top_end = min(int(height * 0.25), height - min_edge)
+    bottom_start = max(min_edge, int(height * 0.70))
+    bottom_end = height - min_edge
+    return top_start, top_end, bottom_start, bottom_end
 
 
 def _estimate_vertical_bounds(image: np.ndarray) -> Tuple[int, int]:
@@ -66,10 +87,7 @@ def _estimate_vertical_bounds(image: np.ndarray) -> Tuple[int, int]:
     height = int(image.shape[0])
     step, win = _vertical_step_profile(image)
 
-    top_start = max(win, int(height * 0.03))
-    top_end = min(int(height * 0.25), height - win)
-    bottom_start = max(win, int(height * 0.70))
-    bottom_end = min(int(height * 0.985), height - win)
+    top_start, top_end, bottom_start, bottom_end = _vertical_search_limits(height, win)
     if top_end <= top_start or bottom_end <= bottom_start:
         raise ValueError("钢管端部搜索范围无效")
 
@@ -85,18 +103,38 @@ def _estimate_vertical_bounds(image: np.ndarray) -> Tuple[int, int]:
 def _reconcile_vertical_bounds(
     frames: Sequence[np.ndarray], bounds: List[Tuple[int, int]],
 ) -> List[Tuple[int, int]]:
-    """Repair a single outlier camera's end bound using the consensus pipe length across views."""
+    """Repair outlier camera end bounds using the consensus pipe length across views."""
     if len(frames) != 4 or len(bounds) != 4:
         return bounds
     spans = np.array([bottom - top for top, bottom in bounds], dtype=np.float64)
+    heights = np.array([int(frame.shape[0]) for frame in frames], dtype=np.float64)
     median_span = float(np.median(spans))
     tolerance = max(120.0, 0.03 * median_span)
     inliers = np.abs(spans - median_span) <= tolerance
-    if int(inliers.sum()) < 3:
-        return bounds
+    if int(inliers.sum()) >= 3:
+        inlier_indices = np.flatnonzero(inliers)
+    else:
+        # When two cameras simultaneously lock onto interior dark bands (shortening their spans),
+        # allow two agreeing same-height views with the longest valid span to anchor the repair.
+        best_pair: Optional[Tuple[int, int]] = None
+        best_span = -1.0
+        for i in range(4):
+            for j in range(i + 1, 4):
+                if abs(heights[i] - heights[j]) >= 128.0:
+                    continue
+                pair_span = 0.5 * (spans[i] + spans[j])
+                pair_tol = max(120.0, 0.03 * pair_span)
+                if abs(spans[i] - spans[j]) <= pair_tol and pair_span > best_span:
+                    others = [k for k in range(4) if k not in (i, j)]
+                    if all(spans[k] < pair_span - pair_tol for k in others):
+                        best_span = pair_span
+                        best_pair = (i, j)
+        if best_pair is None:
+            return bounds
+        inlier_indices = np.array(best_pair, dtype=np.intp)
+        inliers = np.zeros(4, dtype=bool)
+        inliers[inlier_indices] = True
 
-    heights = np.array([int(frame.shape[0]) for frame in frames], dtype=np.float64)
-    inlier_indices = np.flatnonzero(inliers)
     inlier_height = float(np.median(heights[inlier_indices]))
     outlier_indices = [
         int(index) for index in np.flatnonzero(~inliers)
@@ -125,10 +163,7 @@ def _reconcile_vertical_bounds(
         height = int(frame.shape[0])
         step, win = _vertical_step_profile(frame)
         top, bottom = bounds[index]
-        top_min = max(win, int(height * 0.03))
-        top_max = min(int(height * 0.25), height - win)
-        bot_min = max(win, int(height * 0.70))
-        bot_max = min(int(height * 0.985), height - win)
+        top_min, top_max, bot_min, bot_max = _vertical_search_limits(height, win)
         candidates: List[Tuple[float, int, int]] = []
 
         # Hypothesis A: bottom is correct, refine top around bottom - target_span.
@@ -196,7 +231,10 @@ class TubeUnwrapBridge:
         search_y = int(self.config.get("search_y", 75))
         profile = self.config.get("nominal_phase_calibration")
         cameras: List[CameraCalibration] = []
-        for camera_config, (top, bottom) in zip(self.config["cameras"], bounds):
+        for camera_config, frame, (top, bottom) in zip(self.config["cameras"], frames, bounds):
+            frame_height = int(frame.shape[0])
+            margin_y = min(int(top) - 4, frame_height - int(bottom) - 4)
+            cam_search_y = min(search_y, margin_y) if margin_y >= 16 else search_y
             cameras.append(CameraCalibration(
                 left=float(camera_config["left"]),
                 right=float(camera_config["right"]),
@@ -205,7 +243,7 @@ class TubeUnwrapBridge:
                 phase=float(camera_config["phase"]),  # Phase is calibrated on the reference grid.
                 perspective=perspective,
                 search_x=search_x,
-                search_y=search_y,
+                search_y=cam_search_y,
             ))
         return Recipe(
             cameras=tuple(cameras),

@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parent
 SERVICE = HikRobotService()
 INSPECTION = PipeInspection(ROOT / "inspection_settings.json")
 SERVICE.on_panorama_ready = INSPECTION.submit
+SERVICE.on_pipe_leaving = INSPECTION.prewarm
 COORDINATOR = PipelineCoordinator(INSPECTION, SERVICE)
 
 
