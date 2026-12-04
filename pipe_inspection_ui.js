@@ -18,6 +18,7 @@
   const historyReturnLiveBtn = byId("pipeHistoryReturnLiveBtn");
   const historyPassCount = byId("pipeHistoryPassCount");
   const historyFailCount = byId("pipeHistoryFailCount");
+  const historyMismatchCount = byId("pipeHistoryMismatchCount");
   const historyReviewCount = byId("pipeHistoryReviewCount");
   const historyErrorCount = byId("pipeHistoryErrorCount");
   const historyFilterButtons = root.querySelectorAll("[data-history-status]");
@@ -65,6 +66,9 @@
   const status = byId("pipeInspectionStatus");
   const verdict = byId("pipeVerdict");
   const verdictDetail = byId("pipeVerdictDetail");
+  const verdictAction = byId("pipeVerdictAction");
+  const verdictActionText = byId("pipeVerdictActionText");
+  const verdictActionNote = byId("pipeVerdictActionNote");
   const verdictSourceBadge = byId("pipeVerdictSourceBadge");
   const lineState = byId("pipeLineState");
 
@@ -146,15 +150,36 @@
     template: "已录入样管",
     pass: "通过",
     fail: "不通过",
+    mismatch: "模板不匹配",
     review: "待复核",
     error: "检测失败",
   };
   const historyPillLabels = {
     pass: "通过",
     fail: "不通过",
+    mismatch: "未匹配",
     review: "待复核",
     error: "失败",
   };
+  function fallbackActionFor(kind, errText = "") {
+    if (kind === "fail") {
+      return "隔离该根钢管，在「模板对比」视图中人工核验异常孔位，确认后按不合格品处理。";
+    }
+    if (kind === "mismatch") {
+      return "拦停该根钢管，确认是否混入其他型号或换产未切换模板；如为未录入的新管型，请先停止流水线并「录入当前样管」。";
+    }
+    if (kind === "review") {
+      return "请结合「模板对比」视图与孔洞明细人工复核该根钢管，确认无异常后再放行。";
+    }
+    if (kind === "error") {
+      const text = String(errText || "");
+      if (text.includes("连接") || text.includes("离线") || text.toLowerCase().includes("fetch")) {
+        return "请检查本地控制台与推理服务进程是否正常运行，恢复连接后点击刷新或重新检测。";
+      }
+      return "请查看上方报错详情及运行日志，排查相机采集与推理服务状态后重试。";
+    }
+    return "";
+  }
   const backendLabels = {
     cpu: "CPU",
     gpu: "GPU · ONNX",
@@ -195,7 +220,9 @@
   let historyListController = null;
   let historyRequestIsForeground = false;
   let historyItems = [];
-  let historyCounts = { pass: 0, fail: 0, review: 0, error: 0 };
+  let historyCounts = { pass: 0, fail: 0, mismatch: 0, review: 0, error: 0 };
+  let latestMismatchStreak = 0;
+  let latestMismatchFolders = new Set();
   let historyTotal = 0;
   let historyFiltered = 0;
   let historyStatusFilter = "";
@@ -216,6 +243,7 @@
 
   // Viewer & template state
   let zoom = null;
+  let zoomMode = "fit"; // "fit" | "actual" | "custom"
   let busy = false;
   let busyLabel = "";
   let error = "";
@@ -559,6 +587,33 @@
     verdict.textContent = title || "正在读取检测设置";
     verdictDetail.textContent = detail;
     verdictDetail.hidden = !detail;
+
+    const showAction =
+      !(historyMode && historyLoading) &&
+      (kind === "fail" || kind === "mismatch" || kind === "review" || kind === "error");
+    if (showAction) {
+      const actionMsg = (!activeErr && res?.action)
+        ? String(res.action).trim()
+        : fallbackActionFor(kind, activeErr || res?.reason);
+      verdictActionText.textContent = actionMsg;
+      const inLatestStreak =
+        kind === "mismatch" &&
+        latestMismatchStreak >= 2 &&
+        (!historyMode || latestMismatchFolders.has(selectedHistoryId));
+      if (inLatestStreak) {
+        verdictActionNote.textContent = `提示：近期连续 ${latestMismatchStreak} 根未匹配，疑似已换产但未切换检测模板。`;
+        verdictActionNote.hidden = false;
+      } else {
+        verdictActionNote.textContent = "";
+        verdictActionNote.hidden = true;
+      }
+      verdictAction.hidden = !actionMsg;
+    } else {
+      verdictActionText.textContent = "";
+      verdictActionNote.textContent = "";
+      verdictActionNote.hidden = true;
+      verdictAction.hidden = true;
+    }
   }
 
   function fitScaleFor(container, imgEl) {
@@ -569,22 +624,48 @@
     return Math.min(w / imgEl.naturalWidth, h / imgEl.naturalHeight, 1);
   }
 
-  function activeFitScale() {
+  function fitWidthScaleFor(container, imgEl) {
+    if (imgEl.hidden || !imgEl.naturalWidth || !imgEl.naturalHeight) return null;
+    if (container.clientWidth < 20 || container.clientHeight < 20) return null;
+    const rawInnerW = Math.max(40, container.clientWidth - 24);
+    const fillRatio = 0.86;
+    const rawScale = Math.min((rawInnerW * fillRatio) / imgEl.naturalWidth, 1);
+    const needsVScroll = imgEl.naturalHeight * rawScale > Math.max(40, container.clientHeight - 24);
+    const hasVScroll = container.offsetWidth > 0 && (container.offsetWidth - container.clientWidth) >= 4;
+    const innerW = Math.max(40, rawInnerW - (needsVScroll && !hasVScroll ? 17 : 0));
+    return Math.min((innerW * fillRatio) / imgEl.naturalWidth, 1);
+  }
+
+  function activeScaleFor(scaleFn) {
     const scales = [];
     if (viewMode !== "template") {
-      const s = fitScaleFor(scroll, image);
+      const s = scaleFn(scroll, image);
       if (s !== null) scales.push(s);
     }
     if (viewMode !== "current") {
-      const s = fitScaleFor(templateScroll, templateImage);
+      const s = scaleFn(templateScroll, templateImage);
       if (s !== null) scales.push(s);
     }
     return scales.length ? Math.min(...scales) : 1;
   }
 
+  function activeFitScale() {
+    return activeScaleFor(fitScaleFor);
+  }
+
+  function activeWidthScale() {
+    return activeScaleFor(fitWidthScaleFor);
+  }
+
+  function currentScale() {
+    if (zoomMode === "custom" && Number.isFinite(zoom)) return zoom;
+    if (zoomMode === "actual") return activeWidthScale();
+    return activeFitScale();
+  }
+
   function sizeImages() {
     if (root.hidden) return;
-    const scale = zoom ?? activeFitScale();
+    const scale = currentScale();
     if (!image.hidden && image.naturalWidth) {
       image.parentElement.style.width = `${Math.max(1, Math.floor(image.naturalWidth * scale))}px`;
     }
@@ -661,6 +742,7 @@
       const ok = finding.kind === "ok";
       const review = finding.kind === "review";
       const unaligned = review && finding.suspect_kind === "unaligned";
+      const mismatchHole = unaligned && res?.status === "mismatch";
       const refOnly = isReferenceOnlyFinding(finding);
       const key = `f:${idx}`;
       const highlighted = selectedCompareKey === key;
@@ -676,8 +758,8 @@
       const points = contours.flat();
       ctx.lineWidth = Math.max(1.5, (highlighted ? 2.6 : 1.6) * unit);
       if (!refOnly) {
-        const stroke = ok ? "#60f2a7" : (review ? "#efc36c" : "#ff555f");
-        const fill = ok ? "#19ba7060" : (review ? "#efc36c38" : "#ff555f40");
+        const stroke = ok ? "#60f2a7" : (mismatchHole ? "#9d94ff" : (review ? "#efc36c" : "#ff555f"));
+        const fill = ok ? "#19ba7060" : (mismatchHole ? "#9d94ff38" : (review ? "#efc36c38" : "#ff555f40"));
         drawPolygons(ctx, contours, shifts, stroke, fill, false, unit);
       } else if (review) {
         drawPolygons(ctx, contours, shifts, "#efc36c", "#efc36c1c", true, unit);
@@ -689,7 +771,7 @@
         const right0 = (points.length ? Math.max(...points.map((p) => p[0])) : cx + 5 * unit) + margin;
         const top = (points.length ? Math.min(...points.map((p) => p[1])) : cy - 5 * unit) - margin;
         const bottom = (points.length ? Math.max(...points.map((p) => p[1])) : cy + 5 * unit) + margin;
-        ctx.strokeStyle = highlighted ? "#ffe066" : (review ? "#efc36c" : "#ff555f");
+        ctx.strokeStyle = highlighted ? "#ffe066" : (mismatchHole ? "#9d94ff" : (review ? "#efc36c" : "#ff555f"));
         ctx.lineWidth = Math.max(1.8, (highlighted ? 2.4 : 1.6) * unit);
         for (const shift of shifts) {
           const left = left0 + shift;
@@ -706,7 +788,7 @@
         const confTag = finding.low_confidence && Number.isFinite(finding.score)
           ? ` ${(finding.score * 100).toFixed(0)}%`
           : "";
-        drawLabel(ctx, `#${idx + 1}${confTag}`, cx, cy, width, height, unit, "#f6d58f");
+        drawLabel(ctx, `#${idx + 1}${confTag}`, cx, cy, width, height, unit, mismatchHole ? "#c7c1ff" : "#f6d58f");
       } else if (review) {
         const confTag = finding.low_confidence && Number.isFinite(finding.score)
           ? `${(finding.score * 100).toFixed(1)}%`
@@ -716,7 +798,7 @@
       } else if (!ok) {
         const label = [indexPrefix, findingLabel(finding)].filter(Boolean).join(" ");
         drawLabel(ctx, label, cx, cy, width, height, unit, "#ff878e");
-      } else if ((viewMode === "compare" || res?.status === "review") && indexPrefix) {
+      } else if ((viewMode === "compare" || res?.status === "review" || res?.status === "mismatch") && indexPrefix) {
         drawLabel(ctx, indexPrefix, cx, cy, width, height, unit, "#88f7be");
       }
     }
@@ -785,12 +867,14 @@
 
   function scrollPaneTo(container, imgEl, cx, cy, imgWidth, imgHeight) {
     if (imgEl.hidden || !imgWidth || !imgHeight) return;
-    const minZoom = Math.min(1, Math.max(zoom ?? activeFitScale(), 0.45));
-    if ((zoom ?? activeFitScale()) < minZoom) {
+    const cur = currentScale();
+    const minZoom = Math.min(1, Math.max(cur, 0.45));
+    if (zoomMode !== "actual" && cur < minZoom) {
+      zoomMode = "custom";
       zoom = minZoom;
       sizeImages();
     }
-    const scale = zoom ?? activeFitScale();
+    const scale = currentScale();
     const displayW = Math.max(1, Math.floor(imgEl.naturalWidth * scale));
     const displayH = Math.max(1, Math.floor(imgEl.naturalHeight * scale));
     const targetX = (cx / imgWidth) * displayW - container.clientWidth / 2;
@@ -862,13 +946,18 @@
     const pid = activePipeId();
     const findings = res?.pipe_id === pid ? (res.findings || []) : [];
 
+    const isMismatch = res?.status === "mismatch";
     const okCount = findings.filter((f) => f.kind === "ok").length;
-    const reviewCount = findings.filter((f) => f.kind === "review").length;
-    const defectCount = findings.length - okCount - reviewCount;
-    const summaryCounts = reviewCount > 0
+    const unalignedCount = isMismatch
+      ? findings.filter((f) => f.kind === "review" && f.suspect_kind === "unaligned").length
+      : 0;
+    const reviewCount = findings.filter((f) => f.kind === "review").length - unalignedCount;
+    const defectCount = findings.length - okCount - reviewCount - unalignedCount;
+    const summaryCounts = (reviewCount > 0 || unalignedCount > 0)
       ? [
           okCount > 0 ? `合格 ${okCount}` : "",
-          `待复核 ${reviewCount}`,
+          unalignedCount > 0 ? `未匹配已检出 ${unalignedCount}` : "",
+          reviewCount > 0 ? `待复核 ${reviewCount}` : "",
           defectCount > 0 ? `异常 ${defectCount}` : "",
         ].filter(Boolean).join(" · ")
       : `合格 ${okCount} · 异常 ${defectCount}`;
@@ -880,7 +969,9 @@
         return;
       }
       compareDrawer.hidden = false;
-      if (autoOpen) compareDrawer.open = res?.status === "review" || (historyMode && defectCount > 0);
+      if (autoOpen) {
+        compareDrawer.open = res?.status === "review" || isMismatch || (historyMode && defectCount > 0);
+      }
       compareDrawerTitle.textContent = historyMode ? "历史检测孔洞明细" : "本次检测孔洞明细";
       compareDrawerSummary.textContent = `${summaryCounts} · 点击行定位`;
     } else {
@@ -889,9 +980,10 @@
         compareDrawer.hidden = false;
         if (autoOpen) compareDrawer.open = true;
         compareDrawerTitle.textContent = historyMode ? "模板与历史孔洞对比" : "模板与本次孔洞对比";
-        if (res?.status === "review") {
+        if (res?.status === "review" || isMismatch) {
           const legacyHint = res.hole_count > 0 ? "（该旧记录未保存分割轮廓）" : "";
-          compareDrawerSummary.textContent = `待复核：${res.reason || ""}${legacyHint}`;
+          const prefix = isMismatch ? "模板不匹配" : "待复核";
+          compareDrawerSummary.textContent = `${prefix}：${res.reason || ""}${legacyHint}`;
         } else {
           compareDrawerSummary.textContent = res?.status === "error"
             ? `检测失败：${res.reason || ""}`
@@ -941,7 +1033,8 @@
         const td = document.createElement("td");
         if (i === 1) {
           const badge = document.createElement("span");
-          badge.className = `compare-badge ${ok ? "ok" : (review ? "review" : "defect")}`;
+          const mismatchBadge = isMismatch && review && finding.suspect_kind === "unaligned";
+          badge.className = `compare-badge ${ok ? "ok" : (mismatchBadge ? "mismatch" : (review ? "review" : "defect"))}`;
           badge.textContent = findingLabel(finding);
           td.appendChild(badge);
         } else {
@@ -1074,6 +1167,7 @@
     templatePane.hidden = viewMode === "current";
     currentPane.hidden = viewMode === "template";
     currentPaneBar.hidden = viewMode !== "compare";
+    zoomMode = "fit";
     zoom = null;
     updateViewerHeader();
     updateControls();
@@ -1152,6 +1246,7 @@
       }
     }
     if (viewMode === "current") {
+      zoomMode = "fit";
       zoom = null;
       scroll.scrollTo(0, 0);
     }
@@ -1164,19 +1259,22 @@
 
   // ---------- History Panel Logic ----------
 
-  function computeHistorySignature(total, filtered, counts, items) {
+  function computeHistorySignature(total, filtered, counts, streak, items) {
     return JSON.stringify([
       total,
       filtered,
       counts.pass || 0,
       counts.fail || 0,
+      counts.mismatch || 0,
       counts.review || 0,
       counts.error || 0,
+      streak || 0,
       items.map((it) => [
         it.folder_name,
         it.pipe_id,
         it.status,
         it.template_name,
+        it.matched_template_name || "",
         it.hole_count,
         it.review_count || 0,
         it.defect_count || 0,
@@ -1362,6 +1460,7 @@
     const prevScrollTop = historyListEl.scrollTop;
     historyPassCount.textContent = String(historyCounts.pass || 0);
     historyFailCount.textContent = String(historyCounts.fail || 0);
+    if (historyMismatchCount) historyMismatchCount.textContent = String(historyCounts.mismatch || 0);
     historyReviewCount.textContent = String(historyCounts.review || 0);
     historyErrorCount.textContent = String(historyCounts.error || 0);
     historyCount.textContent = historyFiltered !== historyTotal
@@ -1478,6 +1577,13 @@
         meta.appendChild(holeSpan);
       }
 
+      if (item.matched_template_name) {
+        const matchSpan = document.createElement("span");
+        matchSpan.className = "history-card-mismatch";
+        matchSpan.textContent = `疑似模板 ${item.matched_template_name}`;
+        meta.appendChild(matchSpan);
+      }
+
       if (item.status === "review" && item.review_count > 0 && item.defect_count === 0) {
         const revSpan = document.createElement("span");
         revSpan.className = "history-card-review";
@@ -1554,16 +1660,20 @@
       const data = await api(`/history?${params}`, undefined, controller.signal);
       if (historyListController !== controller) return;
       const nextItems = Array.isArray(data.items) ? data.items : [];
-      const nextCounts = data.counts || { pass: 0, fail: 0, review: 0, error: 0 };
+      const nextCounts = data.counts || { pass: 0, fail: 0, mismatch: 0, review: 0, error: 0 };
       const nextTotal = Number(data.total || 0);
       const nextFiltered = Number(data.filtered ?? nextItems.length);
-      const signature = computeHistorySignature(nextTotal, nextFiltered, nextCounts, nextItems);
+      const nextStreak = Number(data.latest_mismatch_streak || 0);
+      const nextStreakFolders = new Set(Array.isArray(data.latest_mismatch_folders) ? data.latest_mismatch_folders : []);
+      const signature = computeHistorySignature(nextTotal, nextFiltered, nextCounts, nextStreak, nextItems);
       const changed = signature !== lastHistorySignature || Boolean(historyListError) || !historyLoadedOnce;
 
       historyItems = nextItems;
       historyCounts = nextCounts;
       historyTotal = nextTotal;
       historyFiltered = nextFiltered;
+      latestMismatchStreak = nextStreak;
+      latestMismatchFolders = nextStreakFolders;
       historyListError = "";
       historyLoadedOnce = true;
       lastHistorySignature = signature;
@@ -1578,6 +1688,7 @@
       if (changed || forceRender) {
         renderHistoryList();
         updateHistoryBanner();
+        if (activeResult()?.status === "mismatch") showStatus();
       }
     } catch (err) {
       if (err.name === "AbortError" || historyListController !== controller) return;
@@ -1668,6 +1779,7 @@
 
     viewMode = "current";
     selectedCompareKey = "";
+    zoomMode = "fit";
     zoom = null;
     templateLoadingId = "";
     viewerStage.dataset.mode = "current";
@@ -1741,7 +1853,7 @@
           updateViewerHeader();
           updateControls();
           drawOverlay();
-          renderCompareTable(liveResult?.status === "review");
+          renderCompareTable(liveResult?.status === "review" || liveResult?.status === "mismatch");
           if (viewMode === "compare") void ensureTemplateLoaded();
         }
       } while (liveResult?.status === "pending");
@@ -1868,7 +1980,7 @@
       try {
         const data = await api(`/result?${new URLSearchParams({ pipe: attempt })}`);
         if (resetToken === liveResetToken && displayed === livePipeId &&
-            (data.result?.status === "error" || data.result?.status === "review")) {
+            (data.result?.status === "error" || data.result?.status === "review" || data.result?.status === "mismatch")) {
           lastCheckedAttempt = attempt;
           liveWatchController?.abort();
           liveResult = data.result;
@@ -1960,10 +2072,19 @@
   for (const button of zoomButtons) {
     button.addEventListener("click", () => {
       const action = button.dataset.zoom;
-      const scale = zoom ?? activeFitScale();
-      if (action === "fit") zoom = null;
-      else if (action === "actual") zoom = 1;
-      else zoom = Math.min(4, Math.max(0.02, scale * (action === "in" ? 1.35 : 1 / 1.35)));
+      const scale = currentScale();
+      if (action === "fit") {
+        zoomMode = "fit";
+        zoom = null;
+      } else if (action === "actual") {
+        zoomMode = "actual";
+        zoom = null;
+        scroll.scrollLeft = 0;
+        templateScroll.scrollLeft = 0;
+      } else {
+        zoomMode = "custom";
+        zoom = Math.min(4, Math.max(0.02, scale * (action === "in" ? 1.35 : 1 / 1.35)));
+      }
       sizeImages();
     });
   }

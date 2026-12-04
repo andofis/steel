@@ -178,7 +178,7 @@
 .inspection-history-stats {
   flex: 0 0 auto;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 1px;
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -191,10 +191,11 @@
   flex-direction: column;
   align-items: center;
   gap: 2px;
-  padding: 6px 4px;
+  padding: 6px 2px;
   background: #081217;
   font-size: 10px;
   color: #7c969e;
+  white-space: nowrap;
 }
 
 .inspection-history-stats .hstat strong {
@@ -205,13 +206,14 @@
 
 .inspection-history-stats .hstat.ok strong { color: #7aeab7; }
 .inspection-history-stats .hstat.fail strong { color: #ff8e97; }
+.inspection-history-stats .hstat.mismatch strong { color: #b9b2ff; }
 .inspection-history-stats .hstat.review strong { color: #f0c979; }
 .inspection-history-stats .hstat.error strong { color: #e2969c; }
 
 .inspection-history-filters {
   flex: 0 0 auto;
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 3px;
   padding: 3px;
   border: 1px solid var(--line);
@@ -491,6 +493,7 @@
 
 .history-record-card[data-status="pass"]::before { background: #5be8a3; }
 .history-record-card[data-status="fail"]::before { background: #ff6b78; }
+.history-record-card[data-status="mismatch"]::before { background: #9389ff; }
 .history-record-card[data-status="review"]::before { background: #efc36c; }
 .history-record-card[data-status="error"]::before { background: #d96b75; }
 
@@ -548,6 +551,11 @@
   color: #ff959c;
 }
 
+.history-status-pill.mismatch {
+  background: rgba(147, 137, 255, 0.22);
+  color: #c7c1ff;
+}
+
 .history-status-pill.review {
   background: rgba(239, 195, 108, 0.2);
   color: #f4d38a;
@@ -570,6 +578,11 @@
 
 .history-card-defect {
   color: #ff959c;
+  font-weight: 600;
+}
+
+.history-card-mismatch {
+  color: #c7c1ff;
   font-weight: 600;
 }
 
@@ -1065,6 +1078,11 @@
   color: #ff959c;
 }
 
+.compare-badge.mismatch {
+  background: rgba(147, 137, 255, 0.22);
+  color: #c7c1ff;
+}
+
 .compare-badge.review {
   background: rgba(239, 195, 108, 0.2);
   color: #f4d38a;
@@ -1101,6 +1119,7 @@
 }
 
 .legend-ok { --legend-color: #60f2a7; }
+.legend-mismatch { --legend-color: #9d94ff; }
 .legend-review { --legend-color: #efc36c; }
 .legend-defect, .legend-missing { --legend-color: #ff7079; }
 .legend-template { --legend-color: #4dd4ff; }
@@ -1171,6 +1190,7 @@
 
 .inspection-status:is([data-status="pass"], [data-status="template"]) #pipeVerdict { color: #80e3b2; }
 .inspection-status:is([data-status="fail"], [data-status="error"]) #pipeVerdict { color: #ffa0a7; }
+.inspection-status[data-status="mismatch"] #pipeVerdict { color: #c2bcff; }
 .inspection-status[data-status="review"] #pipeVerdict { color: #f1cf88; }
 
 #pipeVerdictDetail {
@@ -1178,6 +1198,69 @@
   margin: 6px 0 0;
   font-size: 12px;
   line-height: 1.6;
+}
+
+.inspection-action {
+  margin-top: 10px;
+  padding: 9px 10px 9px 11px;
+  border: 1px solid rgba(132, 180, 192, 0.2);
+  border-left: 3px solid #6c8b94;
+  border-radius: 6px;
+  background: rgba(8, 17, 22, 0.78);
+}
+
+.inspection-status[data-status="fail"] .inspection-action {
+  border-color: rgba(255, 107, 120, 0.26);
+  border-left-color: #ff6b78;
+  background: rgba(54, 21, 27, 0.45);
+}
+
+.inspection-status[data-status="mismatch"] .inspection-action {
+  border-color: rgba(147, 137, 255, 0.3);
+  border-left-color: #9389ff;
+  background: rgba(33, 29, 66, 0.48);
+}
+
+.inspection-status[data-status="review"] .inspection-action {
+  border-color: rgba(239, 195, 108, 0.28);
+  border-left-color: #efc36c;
+  background: rgba(52, 41, 18, 0.42);
+}
+
+.inspection-status[data-status="error"] .inspection-action {
+  border-color: rgba(217, 107, 117, 0.28);
+  border-left-color: #d96b75;
+  background: rgba(48, 22, 26, 0.48);
+}
+
+.inspection-action-label {
+  display: inline-block;
+  margin-bottom: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  color: #9ab5bd;
+}
+
+.inspection-status[data-status="fail"] .inspection-action-label { color: #ff9fa7; }
+.inspection-status[data-status="mismatch"] .inspection-action-label { color: #c7c1ff; }
+.inspection-status[data-status="review"] .inspection-action-label { color: #f4d38a; }
+.inspection-status[data-status="error"] .inspection-action-label { color: #f0a4aa; }
+
+.inspection-action p {
+  margin: 0;
+  color: #d0e1e6;
+  font-size: 11.5px;
+  line-height: 1.58;
+}
+
+.inspection-action-note {
+  margin-top: 6px !important;
+  padding-top: 6px;
+  border-top: 1px dashed rgba(147, 137, 255, 0.28);
+  color: #d8d3ff !important;
+  font-size: 11px !important;
+  font-weight: 600;
 }
 
 .inspection-sidebar :is(button, select, input:not([type="checkbox"])) {

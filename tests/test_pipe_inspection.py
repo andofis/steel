@@ -260,7 +260,10 @@ class PipeInspectionTest(unittest.TestCase):
                 all_hist = controller.list_history(captures)
                 self.assertEqual(all_hist["total"], 3)
                 self.assertEqual(all_hist["filtered"], 3)
-                self.assertEqual(all_hist["counts"], {"pass": 1, "fail": 1, "review": 0, "error": 1})
+                self.assertEqual(
+                    all_hist["counts"],
+                    {"pass": 1, "fail": 1, "mismatch": 0, "review": 0, "error": 1},
+                )
                 # Sorted newest first
                 self.assertEqual(
                     [item["pipe_id"] for item in all_hist["items"]],
@@ -547,3 +550,159 @@ class PipeInspectionTest(unittest.TestCase):
                 controller.prewarm()
                 self.assertTrue(called.wait(timeout=3.0))
             self.assertEqual(paths, ["/v1/warmup?backend=tensorrt"])
+
+    def test_mismatch_cross_template_detection_and_guidance(self):
+        def make_holes(coords):
+            return [
+                {
+                    "center": [x, y],
+                    "contours": [[[x - 4, y - 4], [x + 4, y - 4], [x + 4, y + 4], [x - 4, y + 4]]],
+                    "area": 64.0,
+                    "score": 0.96,
+                }
+                for x, y in coords
+            ]
+
+        base4 = [(120, 400), (410, 1200), (760, 2600), (260, 4300)]
+        tpl_a_holes = make_holes(base4 + [(640, 5800)])  # 5 holes (subset of tpl_c)
+        tpl_b_holes = make_holes(base4 + [(890, 5100), (310, 6600)])  # 6 holes (shares 4 with tpl_c)
+        tpl_c_holes = make_holes(base4 + [(640, 5800), (520, 6900)])  # 6 holes (superset of tpl_a)
+        unknown_holes = make_holes([
+            (90, 300), (210, 900), (530, 1450), (880, 2100),
+            (150, 3400), (620, 4800), (940, 6100), (400, 7100),
+        ])
+        meta = {"width": 1152, "height": 7500, "phase_calibration_id": "auto-ring-v1"}
+
+        def det(holes):
+            return {"width": 1152, "height": 7500, "backend": "cpu", "holes": holes, "elapsed_ms": 5}
+
+        with tempfile.TemporaryDirectory() as temp, PipeInspection(Path(temp) / "index.json") as controller:
+            with patch("pipe_inspection.segment_panorama", side_effect=[det(tpl_a_holes), det(tpl_b_holes), det(tpl_c_holes)]):
+                st_a = controller.record_template("模板A", b"png-a", dict(meta, pipe_id="ta"))
+                id_a = st_a["active_template"]
+                st_b = controller.record_template("模板B", b"png-b", dict(meta, pipe_id="tb"))
+                id_b = st_b["active_template"]
+                st_c = controller.record_template("模板C", b"png-c", dict(meta, pipe_id="tc"))
+                id_c = st_c["active_template"]
+
+            # 1) Active = B, send unknown 8-hole pipe -> mismatch (template_mismatch), action given
+            controller.configure(active_template=id_b)
+            controller.set_enabled(True)
+            with patch("pipe_inspection.segment_panorama", return_value=det(unknown_holes)):
+                controller.submit(b"png", dict(meta, pipe_id="p-unknown"))
+                r_unknown = controller.wait_result("p-unknown", timeout=15)
+            self.assertEqual(r_unknown["status"], "mismatch")
+            self.assertEqual(r_unknown["reason_code"], "template_mismatch")
+            self.assertNotIn("matched_template_name", r_unknown)
+            self.assertIn("录入当前样管", r_unknown["action"])
+
+            # 2) Active = B, send C (shares 4 base holes: 2 missing + 2 extra vs B) -> promoted to mismatch (wrong_template)
+            with patch("pipe_inspection.segment_panorama", return_value=det(tpl_c_holes)):
+                controller.submit(b"png", dict(meta, pipe_id="p-c-on-b"))
+                r_c_on_b = controller.wait_result("p-c-on-b", timeout=15)
+            self.assertEqual(r_c_on_b["status"], "mismatch")
+            self.assertEqual(r_c_on_b["reason_code"], "wrong_template")
+            self.assertEqual(r_c_on_b["matched_template_name"], "模板C")
+            self.assertIn("模板「模板C」", r_c_on_b["action"])
+
+            # 3) Active = A (5h), send C (6h superset: extra=1 vs A) -> promoted to mismatch (wrong_template)
+            controller.set_enabled(False)
+            controller.configure(active_template=id_a)
+            controller.set_enabled(True)
+            with patch("pipe_inspection.segment_panorama", return_value=det(tpl_c_holes)):
+                controller.submit(b"png", dict(meta, pipe_id="p-c-on-a"))
+                r_c_on_a = controller.wait_result("p-c-on-a", timeout=15)
+            self.assertEqual(r_c_on_a["status"], "mismatch")
+            self.assertEqual(r_c_on_a["reason_code"], "wrong_template")
+            self.assertEqual(r_c_on_a["matched_template_name"], "模板C")
+
+            # 4) Active = C (6h), send A (5h subset: missing=1, extra=0 vs C) -> stays fail to avoid masking missing hole,
+            #    while action mentions matching template A.
+            controller.set_enabled(False)
+            controller.configure(active_template=id_c)
+            controller.set_enabled(True)
+            with patch("pipe_inspection.segment_panorama", return_value=det(tpl_a_holes)):
+                controller.submit(b"png", dict(meta, pipe_id="p-a-on-c"))
+                r_a_on_c = controller.wait_result("p-a-on-c", timeout=15)
+            self.assertEqual(r_a_on_c["status"], "fail")
+            self.assertEqual(r_a_on_c["reason_code"], "hole_defect")
+            self.assertEqual(r_a_on_c["matched_template_name"], "模板A")
+            self.assertIn("漏孔 1", r_a_on_c["action"])
+            self.assertIn("模板「模板A」", r_a_on_c["action"])
+
+            # 5) Pass produces no action field
+            with patch("pipe_inspection.segment_panorama", return_value=det(tpl_c_holes)):
+                controller.submit(b"png", dict(meta, pipe_id="p-pass"))
+                r_pass = controller.wait_result("p-pass", timeout=15)
+            self.assertEqual(r_pass["status"], "pass")
+            self.assertNotIn("action", r_pass)
+
+    def test_legacy_history_mismatch_normalization_guidance_and_streak(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            captures = root / "captures"
+            captures.mkdir()
+
+            def put(name, payload):
+                folder = captures / name
+                folder.mkdir()
+                (folder / "inspection.json").write_text(
+                    json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+                )
+
+            put("pipe_20261204_150000_001", {
+                "pipe_id": "pipe_20261204_150000_001",
+                "status": "pass",
+                "reason": "孔洞检测结果符合设定公差。",
+                "findings": [{"kind": "ok"}],
+            })
+            put("pipe_20261204_150100_002", {
+                "pipe_id": "pipe_20261204_150100_002",
+                "status": "review",
+                "reason": "模板与当前展开图的相位标定不同，请使用当前标定重新录入模板",
+                "findings": [],
+            })
+            put("pipe_20261204_150200_003", {
+                "pipe_id": "pipe_20261204_150200_003",
+                "status": "review",
+                "reason": "能一致支持同一对齐位置的孔洞不足。",
+                "findings": [{"kind": "review", "suspect_kind": "unaligned", "area": 4000, "score": 0.95}],
+            })
+            put("pipe_20261204_150300_004", {
+                "pipe_id": "pipe_20261204_150300_004",
+                "status": "review",
+                "reason": "能一致支持同一对齐位置的孔洞不足。",
+                "findings": [{"kind": "review", "suspect_kind": "unaligned", "area": 4100, "score": 0.96}],
+            })
+
+            with PipeInspection(root / "index.json") as controller:
+                listed = controller.list_history(captures)
+                self.assertEqual(
+                    listed["counts"],
+                    {"pass": 1, "fail": 0, "mismatch": 2, "review": 1, "error": 0},
+                )
+                self.assertEqual(listed["latest_mismatch_streak"], 2)
+                self.assertEqual(
+                    listed["latest_mismatch_folders"],
+                    ["pipe_20261204_150300_004", "pipe_20261204_150200_003"],
+                )
+
+                # Streak stays accurate even when filtering to another status.
+                rev_only = controller.list_history(captures, status="review")
+                self.assertEqual(rev_only["filtered"], 1)
+                self.assertEqual(rev_only["latest_mismatch_streak"], 2)
+                self.assertIn("重新采集", rev_only["items"][0]["action"])
+
+                mm_detail = controller.get_history_detail(captures, "pipe_20261204_150300_004")["result"]
+                self.assertEqual(mm_detail["status"], "mismatch")
+                self.assertEqual(mm_detail["reason_code"], "template_mismatch")
+                self.assertTrue(mm_detail["action"])
+
+                # Disk file remains untouched (read-time normalization only).
+                on_disk = json.loads(
+                    (captures / "pipe_20261204_150300_004" / "inspection.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(on_disk["status"], "review")
+
+                pass_detail = controller.get_history_detail(captures, "pipe_20261204_150000_001")["result"]
+                self.assertNotIn("action", pass_detail)

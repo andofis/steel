@@ -368,6 +368,7 @@
           <div class="inspection-history-stats" id="pipeHistoryStats" aria-label="历史结果统计">
             <span class="hstat ok">通过 <strong id="pipeHistoryPassCount">0</strong></span>
             <span class="hstat fail">不通过 <strong id="pipeHistoryFailCount">0</strong></span>
+            <span class="hstat mismatch">未匹配 <strong id="pipeHistoryMismatchCount">0</strong></span>
             <span class="hstat review">复核 <strong id="pipeHistoryReviewCount">0</strong></span>
             <span class="hstat error">失败 <strong id="pipeHistoryErrorCount">0</strong></span>
           </div>
@@ -376,6 +377,7 @@
             <button type="button" role="tab" data-history-status="" aria-selected="true" class="active">全部</button>
             <button type="button" role="tab" data-history-status="pass" aria-selected="false">通过</button>
             <button type="button" role="tab" data-history-status="fail" aria-selected="false">不通过</button>
+            <button type="button" role="tab" data-history-status="mismatch" aria-selected="false">未匹配</button>
             <button type="button" role="tab" data-history-status="review" aria-selected="false">待复核</button>
             <button type="button" role="tab" data-history-status="error" aria-selected="false">失败</button>
           </div>
@@ -522,6 +524,7 @@
 
           <div class="inspection-legend" aria-label="掩膜图例">
             <span class="legend-ok">合格孔</span>
+            <span class="legend-mismatch">未匹配孔</span>
             <span class="legend-review">待复核孔</span>
             <span class="legend-defect">异常孔</span>
             <span class="legend-missing">漏孔位置</span>
@@ -545,6 +548,11 @@
             <div id="pipeInspectionStatus" class="inspection-status" role="status">
               <strong id="pipeVerdict">正在读取检测设置</strong>
               <p id="pipeVerdictDetail" hidden></p>
+              <div id="pipeVerdictAction" class="inspection-action" hidden>
+                <span class="inspection-action-label">处理措施</span>
+                <p id="pipeVerdictActionText"></p>
+                <p id="pipeVerdictActionNote" class="inspection-action-note" hidden></p>
+              </div>
             </div>
           </section>
 

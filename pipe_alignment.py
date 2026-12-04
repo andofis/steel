@@ -213,17 +213,36 @@ def _fit(template, sample, position, reliable):
     pixel = 0.5 / template.grid + 0.5 / sample.grid
     allowance = np.clip(np.maximum(position, pixel), _EPS, .02) + _EPS
     minimum = max(3, max(len(template.holes), len(sample.holes)) // 2 + 1)
-    if reliable.sum() < minimum:
-        return None, '待检钢管的高置信度孔洞不足，无法可靠对齐。'
+    reliable_count = int(reliable.sum())
+    if len(sample.holes) < minimum and reliable_count >= 3:
+        return None, (
+            'mismatch',
+            'template_mismatch',
+            f'待检孔洞数（{len(sample.holes)}）明显少于模板（{len(template.holes)}），与当前模板不匹配。',
+        )
+    if reliable_count < minimum:
+        return None, (
+            'review',
+            'low_confidence_anchors',
+            '待检钢管的高置信度孔洞不足，无法可靠对齐。',
+        )
     candidates = [pose for flipped in (False, True)
                   for pose in _poses(_deltas(template, sample, flipped)[:, reliable], flipped,
                                      allowance, max(3, minimum - 1))]
     if not candidates:
-        return None, '能一致支持同一对齐位置的孔洞不足。'
+        return None, (
+            'mismatch',
+            'template_mismatch',
+            '能一致支持同一对齐位置的孔洞不足，与当前模板不匹配。',
+        )
     candidates.sort(key=lambda pose: (-pose.inliers, pose.scaled_rms))
     best = candidates[0]
     if best.inliers < minimum:
-        return None, '能一致支持同一对齐位置的孔洞不足。'
+        return None, (
+            'mismatch',
+            'template_mismatch',
+            '能一致支持同一对齐位置的孔洞不足，与当前模板不匹配。',
+        )
     for other in candidates[1:]:
         if other.inliers < max(3, best.inliers - 1):
             break
@@ -231,8 +250,12 @@ def _fit(template, sample, position, reliable):
         difference[0] = _wrap_delta(difference[0])
         distinct = other.flipped != best.flipped or np.any(np.abs(difference) > allowance)
         if distinct and other.scaled_rms <= best.scaled_rms + .35:
-            return None, '无法确定唯一的对齐位置，多个方向或偏移量均与孔位吻合。'
-    return best, ''
+            return None, (
+                'review',
+                'ambiguous_pose',
+                '无法确定唯一的对齐位置，多个方向或偏移量均与孔位吻合。',
+            )
+    return best, None
 
 
 def _local_contours(hole, pipe):
@@ -284,8 +307,14 @@ def _finding(kind, center, contours, width):
                 contours=[_wrap_display(contour, width) for contour in contours])
 
 
-def _result(status, reason, alignment=None, findings=()):
-    return dict(status=status, reason=reason, alignment=alignment, findings=list(findings))
+def _result(status, reason, alignment=None, findings=(), *, reason_code=None):
+    return dict(
+        status=status,
+        reason_code=reason_code,
+        reason=reason,
+        alignment=alignment,
+        findings=list(findings),
+    )
 
 
 def _raw_review_findings(sample):
@@ -313,7 +342,7 @@ def _compare(template, sample, pose, alignment, errors, limits, reliable,
     open_sample = ~matches.any(axis=0)
     ambiguous_pos = np.isfinite(distance[0]) & (open_reference[:, None] | open_sample)
     if np.any(ambiguous_pos):
-        review_reasons.append('同一预期孔位附近有多个候选，无法确定孔洞对应关系。')
+        review_reasons.append(('ambiguous_match', '同一预期孔位附近有多个候选，无法确定孔洞对应关系。'))
     ambiguous_ref = ambiguous_pos.any(axis=1) & open_reference
     ambiguous_sample = ambiguous_pos.any(axis=0) & open_sample
 
@@ -326,7 +355,7 @@ def _compare(template, sample, pose, alignment, errors, limits, reliable,
     row_counts = shifted.sum(axis=1)
     col_counts = shifted.sum(axis=0)
     if np.any(col_counts > 1) or np.any(row_counts > 1):
-        review_reasons.append('附近有多个错位候选，无法确定孔洞对应关系。')
+        review_reasons.append(('ambiguous_match', '附近有多个错位候选，无法确定孔洞对应关系。'))
     unique_shifted = shifted & (row_counts[:, None] == 1) & (col_counts[None, :] == 1)
     competing_shifted = shifted & ~unique_shifted
     ambiguous_ref = ambiguous_ref | competing_shifted.any(axis=1)
@@ -348,7 +377,7 @@ def _compare(template, sample, pose, alignment, errors, limits, reliable,
                    for c in ref_contours)
         )
         if out_of_range:
-            review_reasons.append('待检图像未覆盖预期孔洞的全部轴向范围。')
+            review_reasons.append(('axial_out_of_range', '待检图像未覆盖预期孔洞的全部轴向范围。'))
         for coordinates in [center, *ref_contours]:
             coordinates[..., 1] = np.clip(coordinates[..., 1], 0, np.nextafter(axial_span, 0))
         if index not in pairs:
@@ -385,7 +414,7 @@ def _compare(template, sample, pose, alignment, errors, limits, reliable,
             suspect_kind = 'out_of_range' if kind == 'ok' else kind
             kind = 'review'
         elif kind != 'ok' and not reliable[actual_index]:
-            review_reasons.append('疑似异常孔洞的置信度不足，需复核。')
+            review_reasons.append(('low_confidence_defect', '疑似异常孔洞的置信度不足，需复核。'))
             suspect_kind = kind
             low_confidence = True
             kind = 'review'
@@ -426,7 +455,7 @@ def _compare(template, sample, pose, alignment, errors, limits, reliable,
     unmatched = [i for i in range(len(reliable)) if i not in paired and i not in ambiguous_set]
     extras = [i for i in unmatched if surface is None or not _same_end_pattern(surface, sample, i)]
     if any(not reliable[index] for index in extras):
-        review_reasons.append('未匹配孔洞的置信度不足，需复核。')
+        review_reasons.append(('low_confidence_extra', '未匹配孔洞的置信度不足，需复核。'))
     for index in extras:
         hole = sample.holes[index]
         if not reliable[index]:
@@ -441,12 +470,19 @@ def _compare(template, sample, pose, alignment, errors, limits, reliable,
     if len(unmatched) > len(extras):
         alignment['confirmed_end_marks'] = len(unmatched) - len(extras)
     if review_reasons:
-        return _result('review', review_reasons[0], alignment, findings)
+        code, message = review_reasons[0]
+        return _result('review', message, alignment, findings, reason_code=code)
     defects = sum(finding['kind'] != 'ok' for finding in findings)
     reason = f'发现 {defects} 处孔洞异常。' if defects else '孔洞检测结果符合设定公差。'
     if skipped_shapes:
         reason += f'有 {skipped_shapes} 个孔洞的轮廓分辨率不足，未比较形状。'
-    return _result('fail' if defects else 'pass', reason, alignment, findings)
+    return _result(
+        'fail' if defects else 'pass',
+        reason,
+        alignment,
+        findings,
+        reason_code='hole_defect' if defects else 'ok',
+    )
 
 
 def _same_end_pattern(surface, sample, index):
@@ -509,18 +545,23 @@ def inspect_pipe(template, sample, tolerances, *, surface_pngs=None, surface_con
     try:
         limits = validate_tolerances(tolerances)
     except ValueError as exc:
-        return _result('review', f'检测阈值无效：{exc}。')
+        return _result('review', f'检测阈值无效：{exc}。', reason_code='invalid_tolerances')
     pipes = []
     for name, data in (('模板', template), ('待检钢管', sample)):
         try:
             pipes.append(_read_pipe(data))
         except ValueError as exc:
-            return _result('review', f'{name}数据无效：{exc}。')
+            return _result('review', f'{name}数据无效：{exc}。', reason_code='invalid_input')
     template_pipe, sample_pipe = pipes
 
-    if min(len(template_pipe.holes), len(sample_pipe.holes)) < 3:
+    if len(template_pipe.holes) < 3:
+        return _result('review', '模板孔洞数量不足，无法可靠对齐。',
+                       findings=_raw_review_findings(sample_pipe),
+                       reason_code='insufficient_template_holes')
+    if len(sample_pipe.holes) < 3:
         return _result('review', '孔洞数量不足，无法可靠对齐。',
-                       findings=_raw_review_findings(sample_pipe))
+                       findings=_raw_review_findings(sample_pipe),
+                       reason_code='insufficient_holes')
     reliable = np.array([hole.score >= _MIN_ANCHOR_SCORE for hole in sample_pipe.holes])
     position = limits['position_pct'] / 100
     corrected = (_surface_pose(template_pipe, sample_pipe, surface_pngs, position, reliable,
@@ -528,9 +569,12 @@ def inspect_pipe(template, sample, tolerances, *, surface_pngs=None, surface_con
                  if (surface_context is not None or surface_pngs is not None) else None)
     surface = None
     if corrected is None:
-        pose, reason = _fit(template_pipe, sample_pipe, position, reliable)
+        pose, failure = _fit(template_pipe, sample_pipe, position, reliable)
         if pose is None:
-            return _result('review', reason, findings=_raw_review_findings(sample_pipe))
+            fail_status, fail_code, fail_reason = failure
+            return _result(fail_status, fail_reason,
+                           findings=_raw_review_findings(sample_pipe),
+                           reason_code=fail_code)
         projected = template_pipe.centers * pose.sign + pose.shift + [0, int(pose.flipped)]
     else:
         pose, projected, surface = corrected
@@ -555,5 +599,6 @@ def inspect_pipe(template, sample, tolerances, *, surface_pngs=None, surface_con
     comparison = _compare(template_pipe, sample_pipe, pose, alignment, errors, limits, reliable, projected, surface)
     if violations:
         return _result('review', f'对齐所需的{"和".join(violations)}超出允许范围。',
-                       comparison['alignment'], comparison['findings'])
+                       comparison['alignment'], comparison['findings'],
+                       reason_code='pose_out_of_bounds')
     return comparison

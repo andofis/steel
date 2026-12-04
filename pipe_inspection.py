@@ -26,7 +26,216 @@ from urllib.request import Request, urlopen
 DEFAULT_URL = "http://127.0.0.1:8766"
 BACKEND_TIMEOUTS = {"cpu": 180, "gpu": 30, "tensorrt": 30}
 BACKENDS = frozenset(BACKEND_TIMEOUTS)
-HISTORY_STATUSES = frozenset({"pass", "fail", "review", "error"})
+HISTORY_STATUSES = frozenset({"pass", "fail", "mismatch", "review", "error"})
+_DEFECT_LABELS = (
+    ("missing", "漏孔"),
+    ("extra", "多孔"),
+    ("shifted", "孔位偏移"),
+    ("size", "面积异常"),
+    ("shape", "形状异常"),
+)
+
+
+def _is_legacy_mismatch_reason(reason: str) -> bool:
+    return (
+        "能一致支持同一对齐位置的孔洞不足" in reason
+        or "明显少于模板" in reason
+    )
+
+
+def _infer_reason_code(status: str, reason: str) -> str:
+    text = reason or ""
+    lower = text.lower()
+    if status == "pass":
+        return "ok"
+    if status == "mismatch":
+        if "完全吻合" in text or "更匹配模板" in text:
+            return "wrong_template"
+        return "template_mismatch"
+    if status == "fail":
+        return "hole_defect"
+    if status == "review":
+        if "相位标定" in text:
+            return "phase_calibration_mismatch"
+        if "仍在检测" in text:
+            return "queue_busy"
+        if "检测阈值无效" in text:
+            return "invalid_tolerances"
+        if "数据无效" in text:
+            return "invalid_input"
+        if "模板孔洞数量不足" in text:
+            return "insufficient_template_holes"
+        if "孔洞数量不足" in text:
+            return "insufficient_holes"
+        if "高置信度孔洞不足" in text:
+            return "low_confidence_anchors"
+        if "无法确定唯一" in text:
+            return "ambiguous_pose"
+        if "超出允许范围" in text:
+            return "pose_out_of_bounds"
+        if "对应关系" in text:
+            return "ambiguous_match"
+        if "未覆盖预期孔洞" in text:
+            return "axial_out_of_range"
+        if "疑似异常孔洞的置信度不足" in text:
+            return "low_confidence_defect"
+        if "未匹配孔洞的置信度不足" in text:
+            return "low_confidence_extra"
+        if _is_legacy_mismatch_reason(text):
+            return "template_mismatch"
+        return "review_required"
+    if status == "error":
+        if "推理模型已变更" in text:
+            return "model_changed"
+        if "展开图生成失败" in text or "未生成可检测的展开图" in text or "原图不完整" in text:
+            return "unwrap_failed"
+        if "超时" in text or "timeout" in lower:
+            return "inference_timeout"
+        if "无法连接推理服务" in text or "connection" in lower or "10053" in text or "离线" in text:
+            return "inference_connection"
+        return "inspection_error"
+    return ""
+
+
+def build_verdict_guidance(result: dict) -> str:
+    """Return a concise operator remediation step for any non-pass verdict."""
+    status = str(result.get("status") or "")
+    if status not in ("fail", "mismatch", "review", "error"):
+        return ""
+    reason = str(result.get("reason") or "")
+    code = str(result.get("reason_code") or "") or _infer_reason_code(status, reason)
+    matched_name = str(result.get("matched_template_name") or "").strip()
+
+    if status == "fail":
+        findings = result.get("findings") if isinstance(result.get("findings"), list) else []
+        counts: dict[str, int] = {}
+        for item in findings:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "")
+            if kind in ("missing", "extra", "shifted", "size", "shape"):
+                counts[kind] = counts.get(kind, 0) + 1
+        parts = [f"{label} {counts[key]}" for key, label in _DEFECT_LABELS if counts.get(key)]
+        has_count_defect = bool(counts.get("missing") or counts.get("extra"))
+        has_geom_defect = bool(counts.get("shifted") or counts.get("size") or counts.get("shape"))
+        if parts:
+            summary = "、".join(parts)
+            if has_count_defect and not has_geom_defect:
+                advice = (
+                    f"隔离该根钢管并对照「模板对比」核验异常孔位（{summary}），"
+                    "确认是漏冲/多冲还是异物油污遮挡；若连续出现请排查冲孔设备与来料批次。"
+                )
+            elif has_geom_defect and not has_count_defect:
+                advice = (
+                    f"隔离该根钢管并核验异常孔位（{summary}），"
+                    "检查工装定位、冲头磨损或管材展开形变；若实物确认合格，可酌情复核孔洞公差。"
+                )
+            else:
+                advice = (
+                    f"隔离该根钢管并对照「模板对比」逐孔核验（{summary}），"
+                    "排查冲孔设备、异物遮挡及来料批次，确认异常后按不合格品处理。"
+                )
+        else:
+            advice = "隔离该根钢管，在「模板对比」视图中人工核验异常孔位，确认后按不合格品处理。"
+        if matched_name:
+            advice += f" 另：当前孔位与已录入模板「{matched_name}」完全吻合，请同步核对是否混料或忘切模板。"
+        return advice
+
+    if status == "mismatch":
+        if code == "wrong_template" and matched_name:
+            return (
+                f"拦停该根钢管并核对是否混料；当前孔位与模板「{matched_name}」完全吻合。"
+                f"如已换产，请停止流水线并在右侧切换为模板「{matched_name}」后继续检测。"
+            )
+        return (
+            "拦停该根钢管，确认是否混入其他型号或换产未切换模板；"
+            "如为未录入的新管型，请先停止流水线并「录入当前样管」；"
+            "若确认属于当前模板，请排查是否大面积漏孔/错位或孔位偏差公差过严。"
+        )
+
+    if status == "review":
+        review_guides = {
+            "phase_calibration_mismatch": "请停止流水线，使用当前相机相位标定重新采集一根合格样管并录入模板。",
+            "queue_busy": "检测排队繁忙导致该批次跳过自动判定；请人工核验展开图，若频繁出现请拉大送管间隔或改用 GPU / TensorRT 推理。",
+            "insufficient_template_holes": "当前模板少于 3 个孔洞无法可靠对齐，请核查样管分割结果并重新录入合格模板。",
+            "insufficient_holes": "检出孔洞少于 3 个；请排查是否为空管、严重漏冲、光照/曝光异常导致漏检，或送入了少孔型号钢管。",
+            "low_confidence_anchors": "高置信度孔洞不足；请检查钢管表面油污、反光、曝光增益及展开清晰度，并对该管人工复判。",
+            "ambiguous_pose": "孔位呈对称或近似重复分布，无法唯一确定方向；请人工对照「模板对比」视图确认掉头方向与各孔状态。",
+            "pose_out_of_bounds": "孔位已对齐但转角或轴向偏移超出限位；请检查送管定位/光电触发延时，或在「对齐限位与孔洞公差」中适当放宽限位。",
+            "ambiguous_match": "预期孔位附近存在多个候选目标；请点击下方孔洞明细放大查看，排查污渍或重影误检后人工确认。",
+            "axial_out_of_range": "展开图未完整覆盖预期孔洞的轴向范围；请检查光电触发头尾延时及采集是否截断，并对该管复检。",
+            "low_confidence_defect": "存在低置信度疑似异常孔；请点击下方孔洞明细放大查看，排查阴影、反光或边缘毛刺后人工确认。",
+            "low_confidence_extra": "存在低置信度未匹配目标；请点击下方孔洞明细放大查看，确认是油污/反光误检还是真实多孔。",
+            "invalid_tolerances": "请展开右侧「对齐限位与孔洞公差」，检查并重新保存合法的公差数值。",
+            "invalid_input": "检测输入数据异常，请重新采集该根钢管或重新录入模板；如持续出现请检查推理服务输出。",
+        }
+        return review_guides.get(code, "请结合「模板对比」视图与孔洞明细人工复核该根钢管，确认无异常后再放行。")
+
+    error_guides = {
+        "unwrap_failed": "展开图生成失败；请检查报错对应的相机画面、钢管是否跑偏出视野、光源亮度及四路采集完整性，排除后重新送检。",
+        "inference_connection": "无法连接推理服务；请确认推理服务容器或进程正在运行且端口可访问，恢复后重新检测。",
+        "inference_timeout": "推理请求超时；请检查 GPU/CPU 负载与推理服务状态，必要时重启服务或切换至 TensorRT 后端。",
+        "model_changed": "推理模型版本已变更；请停止流水线，重新采集合格样管并录入新模板后再开启检测。",
+    }
+    return error_guides.get(code, "请查看上方报错详情及运行日志，排查相机采集与推理服务状态后重新检测该根钢管。")
+
+
+def _normalize_archived_result(data: dict) -> dict:
+    """Normalize legacy inspection.json payloads on read without mutating disk files."""
+    normalized = dict(data)
+    status = str(normalized.get("status") or "error")
+    reason = str(normalized.get("reason") or "")
+    has_code = bool(normalized.get("reason_code"))
+    if status == "review" and not has_code and _is_legacy_mismatch_reason(reason):
+        status = "mismatch"
+        normalized["status"] = status
+        normalized["reason_code"] = "template_mismatch"
+    elif not has_code and status in HISTORY_STATUSES:
+        normalized["reason_code"] = _infer_reason_code(status, reason)
+    if status in ("fail", "mismatch", "review", "error") and not normalized.get("action"):
+        normalized["action"] = build_verdict_guidance(normalized)
+    return normalized
+
+
+def _find_matching_template(detection: dict, active_template: dict, other_templates: list[dict], limits: dict) -> dict | None:
+    """Pure geometric cross-check against other enrolled templates when active fails or mismatches."""
+    if not other_templates:
+        return None
+    from pipe_alignment import inspect_pipe
+
+    active_phase = active_template.get("phase_calibration_id")
+    det_model = detection.get("model_id")
+    matches: list[tuple[int, float, dict]] = []
+    for candidate in other_templates:
+        if candidate.get("id") == active_template.get("id"):
+            continue
+        if candidate.get("phase_calibration_id") != active_phase:
+            continue
+        cand_model = candidate.get("model_id")
+        if cand_model and det_model and cand_model != det_model:
+            continue
+        verdict = inspect_pipe(candidate, detection, limits)
+        if verdict.get("status") != "pass":
+            continue
+        align = verdict.get("alignment") or {}
+        inliers = int(align.get("inliers") or len(candidate.get("holes") or ()))
+        rms = float(align.get("rms_position_pct") if align.get("rms_position_pct") is not None else 999.0)
+        matches.append((inliers, rms, candidate))
+    if not matches:
+        return None
+    matches.sort(key=lambda item: (-item[0], item[1]))
+    best_inliers, best_rms, best_tpl = matches[0]
+    if len(matches) > 1:
+        second_inliers, second_rms, _ = matches[1]
+        if second_inliers == best_inliers and abs(second_rms - best_rms) <= 0.05:
+            return None
+    return {
+        "id": str(best_tpl["id"]),
+        "name": str(best_tpl["name"]),
+        "hole_count": len(best_tpl.get("holes") or ()),
+        "inliers": best_inliers,
+        "rms_position_pct": round(best_rms, 3),
+    }
 _PIPE_TIMESTAMP_RE = re.compile(r"(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_(\d{3}))?")
 TOLERANCE_LIMITS = {
     "max_rotation_deg": (180, 0, 180),
@@ -293,6 +502,7 @@ def _extract_timestamps(folder: Path, insp_mtime: float, capture_meta: dict) -> 
 
 
 def _summarize_inspection(folder: Path, data: dict, captured_at: str, inspected_at: str, has_image: bool) -> dict:
+    data = _normalize_archived_result(data)
     findings = data.get("findings") if isinstance(data.get("findings"), list) else []
     ok_count = 0
     review_count = 0
@@ -324,10 +534,14 @@ def _summarize_inspection(folder: Path, data: dict, captured_at: str, inspected_
         "folder_name": folder_name,
         "pipe_id": pipe_id,
         "status": status,
+        "reason_code": str(data.get("reason_code") or ""),
         "template_id": str(data.get("template_id") or ""),
         "template_name": str(data.get("template_name") or ""),
+        "matched_template_id": str(data.get("matched_template_id") or ""),
+        "matched_template_name": str(data.get("matched_template_name") or ""),
         "backend": str(data.get("backend") or ""),
         "reason": str(data.get("reason") or ""),
+        "action": str(data.get("action") or ""),
         "hole_count": hole_count,
         "ok_count": ok_count,
         "review_count": review_count,
@@ -588,11 +802,23 @@ class PipeInspection:
             while len(self._results) > 32:
                 self._results.popitem(last=False)
             if png is None and image is None:
-                result.update(status="error", reason=info.get("failure_reason") or "未生成可检测的展开图")
+                result.update(
+                    status="error",
+                    reason_code="unwrap_failed",
+                    reason=info.get("failure_reason") or "未生成可检测的展开图",
+                )
             elif template.get("phase_calibration_id") != info.get("phase_calibration_id"):
-                result.update(status="review", reason="模板与当前展开图的相位标定不同，请使用当前标定重新录入模板")
+                result.update(
+                    status="review",
+                    reason_code="phase_calibration_mismatch",
+                    reason="模板与当前展开图的相位标定不同，请使用当前标定重新录入模板",
+                )
             elif self._running >= 2:
-                result.update(status="review", reason="上一根钢管仍在检测，当前批次需要复核")
+                result.update(
+                    status="review",
+                    reason_code="queue_busy",
+                    reason="上一根钢管仍在检测，当前批次需要复核",
+                )
             else:
                 self._running += 1
                 self._executor.submit(
@@ -600,6 +826,9 @@ class PipeInspection:
                     image=image, after_encode=after_encode,
                 )
                 return True
+            action = build_verdict_guidance(result)
+            if action:
+                result["action"] = action
             self._archive_result(archive, result)
             self._condition.notify_all()
             return True
@@ -698,16 +927,53 @@ class PipeInspection:
                 template, detection, limits,
                 surface_pngs=surface_pngs, surface_context=surface_context,
             ))
+            if result.get("status") in ("mismatch", "fail"):
+                with self._condition:
+                    other_templates = [
+                        item for tid, item in self._templates.items() if tid != template["id"]
+                    ]
+                matched = _find_matching_template(detection, template, other_templates, limits)
+                if matched is not None:
+                    result["matched_template_id"] = matched["id"]
+                    result["matched_template_name"] = matched["name"]
+                    if result["status"] == "mismatch":
+                        result["reason_code"] = "wrong_template"
+                        result["reason"] = (
+                            f'与当前模板「{template["name"]}」不匹配，'
+                            f'但与已录入模板「{matched["name"]}」完全吻合。'
+                        )
+                    else:
+                        findings = result.get("findings") or []
+                        has_extra = any(f.get("kind") == "extra" for f in findings)
+                        if has_extra:
+                            defect_count = sum(f.get("kind") != "ok" for f in findings)
+                            result["status"] = "mismatch"
+                            result["reason_code"] = "wrong_template"
+                            result["reason"] = (
+                                f'按当前模板「{template["name"]}」存在 {defect_count} 处异常，'
+                                f'但与已录入模板「{matched["name"]}」完全吻合。'
+                            )
             result["inference_ms"] = detection.get("elapsed_ms")
             result["hole_count"] = len(detection["holes"])
         except Exception as exc:
-            result.update(status="error", reason=str(exc), findings=[])
+            err_reason = str(exc)
+            result.update(
+                status="error",
+                reason_code=_infer_reason_code("error", err_reason),
+                reason=err_reason,
+                findings=[],
+            )
         finally:
             if prep_future is not None and not prep_future.done() and not prep_future.cancel():
                 try:
                     prep_future.exception()
                 except Exception:
                     pass
+        action = build_verdict_guidance(result)
+        if action:
+            result["action"] = action
+        else:
+            result.pop("action", None)
         result["inspection_ms"] = round((time.perf_counter() - started) * 1000, 1)
         if info.get("last_frame_epoch") is not None:
             result["after_last_frame_ms"] = round((time.time() - info["last_frame_epoch"]) * 1000, 1)
@@ -815,11 +1081,18 @@ class PipeInspection:
             reverse=True,
         )
 
-        counts = {"pass": 0, "fail": 0, "review": 0, "error": 0}
+        counts = {"pass": 0, "fail": 0, "mismatch": 0, "review": 0, "error": 0}
         for item in entries:
             st = item["status"]
             if st in counts:
                 counts[st] += 1
+
+        latest_mismatch_folders: list[str] = []
+        for item in entries:
+            if item["status"] == "mismatch":
+                latest_mismatch_folders.append(item["folder_name"])
+            else:
+                break
 
         filtered = entries
         if status_filter:
@@ -830,7 +1103,9 @@ class PipeInspection:
                 if needle in item["pipe_id"].lower()
                 or needle in item["folder_name"].lower()
                 or needle in item["template_name"].lower()
+                or needle in item["matched_template_name"].lower()
                 or needle in item["reason"].lower()
+                or needle in item["action"].lower()
                 or needle in item["captured_at"].lower()
                 or needle in item["backend"].lower()
             ]
@@ -839,6 +1114,8 @@ class PipeInspection:
             "total": len(entries),
             "filtered": len(filtered),
             "counts": counts,
+            "latest_mismatch_streak": len(latest_mismatch_folders),
+            "latest_mismatch_folders": latest_mismatch_folders[:20],
             "items": filtered[offset:offset + limit],
             "output_dir": str(root),
         }
@@ -855,6 +1132,7 @@ class PipeInspection:
             raise ValueError(f"无法解析历史检测结果：{exc}") from exc
         if not isinstance(data, dict):
             raise ValueError("历史检测结果格式无效")
+        data = _normalize_archived_result(data)
         capture_meta = _read_capture_meta(folder)
         captured_at, inspected_at = _extract_timestamps(folder, insp_stat.st_mtime, capture_meta)
         has_image = (folder / "unwrapped.png").is_file()

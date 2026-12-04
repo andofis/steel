@@ -286,17 +286,35 @@ class InspectPipeTest(unittest.TestCase):
                                     for f in result['findings']))
 
     def test_insufficient_consensus_never_becomes_defect_findings(self):
-        cases = [pipe([]), pipe(CENTERS[:2]),
-                 pipe(CENTERS[:4] + [(x, 1 - y) for x, y in CENTERS[4:]]),
-                 pipe([(.05, .31)] * 8)]
-        for sample in cases:
-            with self.subTest(holes=len(sample['holes'])):
+        for sample in (pipe([]), pipe(CENTERS[:2])):
+            with self.subTest(review_holes=len(sample['holes'])):
                 result = inspect_pipe(pipe(), sample, {})
                 self.assertReview(result, '对齐')
+                self.assertEqual(result['reason_code'], 'insufficient_holes')
                 self.assertIsNone(result['alignment'])
                 self.assertEqual(len(result['findings']), len(sample['holes']))
                 self.assertTrue(all(f['kind'] == 'review' and f['suspect_kind'] == 'unaligned'
                                     for f in result['findings']))
+
+        mismatch_cases = [
+            pipe(CENTERS[:4]),  # 4 high-confidence holes < minimum 5 for 8-hole template
+            pipe(CENTERS[:4] + [(x, 1 - y) for x, y in CENTERS[4:]]),
+            pipe([(.05, .31)] * 8),
+        ]
+        for sample in mismatch_cases:
+            with self.subTest(mismatch_holes=len(sample['holes'])):
+                result = inspect_pipe(pipe(), sample, {})
+                self.assertEqual(result['status'], 'mismatch', result)
+                self.assertEqual(result['reason_code'], 'template_mismatch')
+                self.assertIn('不匹配', result['reason'])
+                self.assertIsNone(result['alignment'])
+                self.assertEqual(len(result['findings']), len(sample['holes']))
+                self.assertTrue(all(f['kind'] == 'review' and f['suspect_kind'] == 'unaligned'
+                                    for f in result['findings']))
+
+        short_template = inspect_pipe(pipe(CENTERS[:2]), pipe(), {})
+        self.assertReview(short_template, '模板孔洞数量不足')
+        self.assertEqual(short_template['reason_code'], 'insufficient_template_holes')
 
     def test_competing_shifted_candidates_require_review(self):
         sample = pipe(CENTERS[:-1])
