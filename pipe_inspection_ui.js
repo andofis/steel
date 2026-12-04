@@ -518,9 +518,13 @@
       templatePaneMeta.textContent = "";
     }
 
+    templatePaneTitle.title = templatePaneTitle.textContent;
+    templatePaneMeta.title = templatePaneMeta.textContent;
+
     currentPaneTitle.textContent = historyMode ? "历史分割" : "本次分割";
     const verdictTag = res?.pipe_id === pid && statusLabels[res.status] ? ` · ${statusLabels[res.status]}` : "";
     currentPaneMeta.textContent = pid ? `${pid}${verdictTag}` : "等待采图";
+    currentPaneMeta.title = currentPaneMeta.textContent;
   }
 
   function showSettings(next, mode) {
