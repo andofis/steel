@@ -1395,6 +1395,56 @@
 }
 .inspection-limits input { width: 100%; }
 
+.inspection-storage-panel {
+  padding: 12px 15px;
+}
+
+.inspection-storage-tag {
+  color: #829ea5;
+  font-family: var(--mono);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.inspection-storage {
+  display: grid;
+  gap: 8px;
+  margin-top: 9px;
+}
+
+.inspection-storage-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgba(8, 17, 22, 0.72);
+}
+
+.inspection-storage-box svg {
+  width: 17px;
+  height: 17px;
+  flex: 0 0 auto;
+  color: #6f9099;
+}
+
+#pipeOutputPath {
+  min-width: 0;
+  color: #b7ccd2;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.inspection-storage-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
 @media (max-width: 1280px) {
   .inspection-workspace {
     grid-template-columns: 252px minmax(0, 1fr) 292px;

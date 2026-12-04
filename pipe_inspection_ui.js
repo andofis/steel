@@ -71,6 +71,9 @@
   const verdictActionNote = byId("pipeVerdictActionNote");
   const verdictSourceBadge = byId("pipeVerdictSourceBadge");
   const lineState = byId("pipeLineState");
+  const outputPathEl = byId("pipeOutputPath");
+  const chooseOutputBtn = byId("pipeChooseOutputBtn");
+  const openOutputBtn = byId("pipeOpenOutputBtn");
 
   // Viewer controls
   const viewerTitle = byId("inspectionViewerTitle");
@@ -1987,7 +1990,15 @@
     if (serverState.output_path && serverState.output_path !== lastOutputPath) {
       const changedDir = Boolean(lastOutputPath);
       lastOutputPath = serverState.output_path;
+      if (outputPathEl) {
+        outputPathEl.textContent = lastOutputPath;
+        outputPathEl.title = lastOutputPath;
+      }
       if (changedDir) {
+        closeHistoryDeleteConfirm();
+        selectedBatchIds.clear();
+        if (historyBatchMode) setHistoryBatchMode(false);
+        if (historyMode) exitHistoryMode();
         lastHistorySignature = "";
         void refreshHistory({ silent: true, forceRender: true });
       }
@@ -2274,6 +2285,16 @@
       [key, Number(value) / (key === "shape_iou" ? 100 : 1)]));
     void change("/config", { tolerances: values });
   });
+  if (chooseOutputBtn) {
+    chooseOutputBtn.addEventListener("click", () => {
+      void window.consoleBus?.chooseOutputDirectory?.(chooseOutputBtn);
+    });
+  }
+  if (openOutputBtn) {
+    openOutputBtn.addEventListener("click", () => {
+      void window.consoleBus?.openOutputDirectory?.(openOutputBtn);
+    });
+  }
 
   // Console bus events from app.js
   window.addEventListener("console:state", (event) => {

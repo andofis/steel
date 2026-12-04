@@ -1050,6 +1050,8 @@
     setView,
     getServerState: () => state.server,
     pollStateNow: pollState,
+    chooseOutputDirectory: (button) => runAction(button, "选择中", chooseOutputDirectory),
+    openOutputDirectory: (button) => runAction(button, "打开中", openOutputDirectory),
   };
 
   init().catch((error) => {

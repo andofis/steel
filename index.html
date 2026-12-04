@@ -605,6 +605,25 @@
               </form>
             </details>
           </section>
+
+          <section class="inspection-panel panel inspection-storage-panel" aria-labelledby="inspectionStorageTitle">
+            <div class="inspection-panel-head">
+              <h2 id="inspectionStorageTitle">保存位置</h2>
+              <span class="inspection-storage-tag">本地目录</span>
+            </div>
+            <div class="inspection-storage">
+              <div class="inspection-storage-box">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 7h7l2 2h9v10H3z"/>
+                </svg>
+                <span id="pipeOutputPath" title="captures">captures</span>
+              </div>
+              <div class="inspection-storage-actions">
+                <button id="pipeChooseOutputBtn" type="button">更改目录</button>
+                <button id="pipeOpenOutputBtn" type="button">打开目录</button>
+              </div>
+            </div>
+          </section>
         </aside>
       </div>
     </section>
