@@ -8,6 +8,7 @@ import math
 import os
 import re
 import select
+import shutil
 import socket
 import threading
 import time
@@ -294,6 +295,7 @@ def _extract_timestamps(folder: Path, insp_mtime: float, capture_meta: dict) -> 
 def _summarize_inspection(folder: Path, data: dict, captured_at: str, inspected_at: str, has_image: bool) -> dict:
     findings = data.get("findings") if isinstance(data.get("findings"), list) else []
     ok_count = 0
+    review_count = 0
     defect_counts: dict[str, int] = {}
     for item in findings:
         if not isinstance(item, dict):
@@ -301,6 +303,8 @@ def _summarize_inspection(folder: Path, data: dict, captured_at: str, inspected_
         kind = str(item.get("kind") or "")
         if kind == "ok":
             ok_count += 1
+        elif kind == "review":
+            review_count += 1
         elif kind:
             defect_counts[kind] = defect_counts.get(kind, 0) + 1
     defect_count = sum(defect_counts.values())
@@ -310,7 +314,12 @@ def _summarize_inspection(folder: Path, data: dict, captured_at: str, inspected_
     status = str(data.get("status") or "error")
     hole_count = data.get("hole_count")
     if hole_count is None and findings:
-        hole_count = len([f for f in findings if isinstance(f, dict) and f.get("kind") != "missing"])
+        hole_count = len([
+            f for f in findings
+            if isinstance(f, dict)
+            and f.get("kind") != "missing"
+            and not (f.get("kind") == "review" and f.get("area") is None)
+        ])
     return {
         "folder_name": folder_name,
         "pipe_id": pipe_id,
@@ -321,6 +330,7 @@ def _summarize_inspection(folder: Path, data: dict, captured_at: str, inspected_
         "reason": str(data.get("reason") or ""),
         "hole_count": hole_count,
         "ok_count": ok_count,
+        "review_count": review_count,
         "defect_count": defect_count,
         "defect_counts": defect_counts,
         "width": data.get("width"),
@@ -881,6 +891,77 @@ class PipeInspection:
             except (OSError, ValueError):
                 pass
         return image_path.read_bytes(), meta
+
+    def delete_history(
+        self,
+        archive_root: Path,
+        folder_name: str,
+        *,
+        active_save_pipe_id: str = "",
+    ) -> dict:
+        folder = _resolve_history_dir(archive_root, folder_name)
+        raw_target = Path(archive_root) / folder_name
+        if raw_target.is_symlink():
+            raise ValueError("不允许删除符号链接目录")
+        insp_path = folder / "inspection.json"
+        if not insp_path.is_file():
+            raise FileNotFoundError("该目录不是有效的历史检测记录")
+        pipe_id = folder.name
+        try:
+            data = json.loads(insp_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("pipe_id"):
+                pipe_id = str(data["pipe_id"])
+        except (OSError, ValueError):
+            pass
+        if active_save_pipe_id and active_save_pipe_id in (folder.name, pipe_id):
+            raise RuntimeError("该批次正在保存文件，请等待保存完成后再删除")
+        with self._condition:
+            for key in (pipe_id, folder.name):
+                existing = self._results.get(key)
+                if existing is not None and existing.get("status") == "pending":
+                    raise RuntimeError("该批次正在检测中，请稍后再删除")
+        try:
+            shutil.rmtree(folder)
+        except OSError as exc:
+            raise RuntimeError(f"删除历史记录目录失败，可能有文件正被占用：{exc}") from exc
+        with self._history_lock:
+            self._history_cache.pop(str(insp_path), None)
+        with self._condition:
+            for key in (pipe_id, folder.name):
+                existing = self._results.get(key)
+                if existing is not None and existing.get("status") != "pending":
+                    self._results.pop(key, None)
+        return {"folder_name": folder.name, "pipe_id": pipe_id}
+
+    def delete_history_batch(
+        self,
+        archive_root: Path,
+        folder_names,
+        *,
+        active_save_pipe_id: str = "",
+    ) -> dict:
+        if not isinstance(folder_names, list) or not folder_names:
+            raise ValueError("请选择要删除的历史记录")
+        if len(folder_names) > 500:
+            raise ValueError("单次最多删除 500 条历史记录")
+        unique_names: list[str] = []
+        seen: set[str] = set()
+        for item in folder_names:
+            if not isinstance(item, str) or not item:
+                raise ValueError("无效的历史记录编号")
+            if item not in seen:
+                seen.add(item)
+                unique_names.append(item)
+        deleted: list[dict] = []
+        failed: list[dict] = []
+        for name in unique_names:
+            try:
+                deleted.append(self.delete_history(archive_root, name, active_save_pipe_id=active_save_pipe_id))
+            except (ValueError, FileNotFoundError, RuntimeError) as exc:
+                failed.append({"folder_name": name, "error": str(exc)})
+        if not deleted and failed:
+            raise RuntimeError(failed[0]["error"])
+        return {"deleted": deleted, "failed": failed}
 
     @staticmethod
     def resolve_history_folder(archive_root: Path, folder_name: str) -> Path:

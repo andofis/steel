@@ -314,6 +314,82 @@ class PipeInspectionTest(unittest.TestCase):
                 refreshed = controller.list_history(captures, status="error")
                 self.assertTrue(refreshed["items"][0]["has_image"])
 
+    def test_history_review_count_and_safe_deletion(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            captures = root / "captures"
+            captures.mkdir()
+
+            for name, status, findings in [
+                (
+                    "pipe_20261204_100000_001",
+                    "review",
+                    [
+                        {"kind": "ok", "area": 500},
+                        {"kind": "review", "suspect_kind": "extra", "area": 120, "low_confidence": True},
+                        {"kind": "review", "suspect_kind": "ambiguous_ref"},
+                    ],
+                ),
+                ("pipe_20261204_100100_002", "pass", [{"kind": "ok", "area": 500}]),
+                ("pipe_20261204_100200_003", "fail", [{"kind": "extra", "area": 300}]),
+            ]:
+                folder = captures / name
+                folder.mkdir()
+                (folder / "inspection.json").write_text(
+                    json.dumps({"pipe_id": name, "status": status, "findings": findings}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                (folder / "unwrapped.png").write_bytes(b"PNG")
+
+            unrelated = captures / "问题展开"
+            unrelated.mkdir()
+            (unrelated / "keep.txt").write_text("keep", encoding="utf-8")
+
+            with PipeInspection(root / "index.json") as controller:
+                listed = controller.list_history(captures)
+                review_item = next(it for it in listed["items"] if it["folder_name"] == "pipe_20261204_100000_001")
+                self.assertEqual(review_item["ok_count"], 1)
+                self.assertEqual(review_item["review_count"], 2)
+                self.assertEqual(review_item["defect_count"], 0)
+                self.assertEqual(review_item["hole_count"], 2)
+
+                # Reject deleting unrelated folders without inspection.json and path traversal.
+                with self.assertRaises(FileNotFoundError):
+                    controller.delete_history(captures, "问题展开")
+                self.assertTrue((unrelated / "keep.txt").is_file())
+                for bad_id in ("../captures", "..", ".", "a/b", "a\\b", ""):
+                    with self.assertRaises(ValueError):
+                        controller.delete_history(captures, bad_id)
+
+                # Reject deleting a record currently being saved or inspected.
+                with self.assertRaisesRegex(RuntimeError, "正在保存"):
+                    controller.delete_history(
+                        captures, "pipe_20261204_100000_001", active_save_pipe_id="pipe_20261204_100000_001"
+                    )
+                controller._results["pipe_20261204_100000_001"] = {"status": "pending"}
+                with self.assertRaisesRegex(RuntimeError, "正在检测"):
+                    controller.delete_history(captures, "pipe_20261204_100000_001")
+                controller._results["pipe_20261204_100000_001"] = {"status": "review"}
+
+                # Single delete succeeds and cleans cache & in-memory result.
+                removed = controller.delete_history(captures, "pipe_20261204_100000_001")
+                self.assertEqual(removed["pipe_id"], "pipe_20261204_100000_001")
+                self.assertFalse((captures / "pipe_20261204_100000_001").exists())
+                self.assertNotIn("pipe_20261204_100000_001", controller._results)
+
+                # Batch delete removes valid items and reports partial failures cleanly.
+                outcome = controller.delete_history_batch(
+                    captures,
+                    ["pipe_20261204_100100_002", "pipe_20261204_100100_002", "does_not_exist"],
+                )
+                self.assertEqual([d["folder_name"] for d in outcome["deleted"]], ["pipe_20261204_100100_002"])
+                self.assertEqual([f["folder_name"] for f in outcome["failed"]], ["does_not_exist"])
+                self.assertFalse((captures / "pipe_20261204_100100_002").exists())
+
+                remaining = controller.list_history(captures)
+                self.assertEqual([it["folder_name"] for it in remaining["items"]], ["pipe_20261204_100200_003"])
+                self.assertTrue((unrelated / "keep.txt").is_file())
+
     def test_submit_accepts_in_memory_image_before_png_encoding(self):
         import threading
         import numpy as np

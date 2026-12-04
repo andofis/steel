@@ -22,6 +22,16 @@
   const historyErrorCount = byId("pipeHistoryErrorCount");
   const historyFilterButtons = root.querySelectorAll("[data-history-status]");
   const historySearchInput = byId("pipeHistorySearch");
+  const historyBatchBtn = byId("pipeHistoryBatchBtn");
+  const historyBatchBar = byId("pipeHistoryBatchBar");
+  const historySelectAll = byId("pipeHistorySelectAll");
+  const historySelectedCount = byId("pipeHistorySelectedCount");
+  const historyBatchDeleteBtn = byId("pipeHistoryBatchDeleteBtn");
+  const historyBatchCancelBtn = byId("pipeHistoryBatchCancelBtn");
+  const historyDeleteConfirm = byId("pipeHistoryDeleteConfirm");
+  const historyDeleteConfirmText = byId("pipeHistoryDeleteConfirmText");
+  const historyConfirmDeleteBtn = byId("pipeHistoryConfirmDeleteBtn");
+  const historyCancelDeleteBtn = byId("pipeHistoryCancelDeleteBtn");
   const historyListEl = byId("pipeHistoryList");
 
   // History review banner controls
@@ -31,7 +41,12 @@
   const historyPrevBtn = byId("pipeHistoryPrevBtn");
   const historyNextBtn = byId("pipeHistoryNextBtn");
   const historyOpenFolderBtn = byId("pipeHistoryOpenFolderBtn");
+  const historyDeleteBtn = byId("pipeHistoryDeleteBtn");
   const historyBackToLiveBtn = byId("pipeHistoryBackToLiveBtn");
+  const historyBannerDeleteConfirm = byId("pipeHistoryBannerDeleteConfirm");
+  const historyBannerDeleteText = byId("pipeHistoryBannerDeleteText");
+  const historyBannerConfirmDeleteBtn = byId("pipeHistoryBannerConfirmDeleteBtn");
+  const historyBannerCancelDeleteBtn = byId("pipeHistoryBannerCancelDeleteBtn");
 
   // Verdict & Settings controls
   const select = byId("pipeTemplateSelect");
@@ -91,12 +106,41 @@
 
   const findingNames = {
     ok: "合格",
+    review: "待复核",
     missing: "漏孔",
     extra: "多孔",
     shifted: "孔位偏移",
     size: "面积异常",
     shape: "形状异常",
   };
+  const reviewSuspectNames = {
+    extra: "疑似多孔",
+    shifted: "疑似偏移",
+    size: "疑似面积异常",
+    shape: "疑似形状异常",
+    ambiguous: "候选冲突",
+    ambiguous_ref: "冲突孔位",
+    out_of_range: "超出范围",
+    unaligned: "已检出",
+  };
+  function findingLabel(finding) {
+    if (!finding) return "";
+    if (finding.kind === "review") {
+      return reviewSuspectNames[finding.suspect_kind] || findingNames.review;
+    }
+    return findingNames[finding.kind] || finding.kind;
+  }
+  function isReferenceOnlyFinding(finding) {
+    return Boolean(
+      finding && (
+        finding.kind === "missing" ||
+        (finding.kind === "review" && (
+          finding.suspect_kind === "ambiguous_ref" ||
+          (finding.suspect_kind === "out_of_range" && !Number.isFinite(finding.area))
+        ))
+      ),
+    );
+  }
   const statusLabels = {
     pending: "正在检测",
     template: "已录入样管",
@@ -118,6 +162,7 @@
   };
 
   const COLLAPSE_STORAGE_KEY = "pipeInspection.historyCollapsed.v1";
+  const HISTORY_AUTO_REFRESH_MS = 4000;
 
   // Pipeline & Live state
   let settings = null;
@@ -130,6 +175,8 @@
   let liveResult = null;
   let liveWatchController = null;
   let lastCheckedAttempt = "";
+  let lastCompletedSaveKey = "";
+  let lastHistorySyncedKey = "";
   let lastOutputPath = "";
 
   // History browser & review state
@@ -140,6 +187,7 @@
   let historyDetailError = "";
   let historyDetailController = null;
   let historyListController = null;
+  let historyRequestIsForeground = false;
   let historyItems = [];
   let historyCounts = { pass: 0, fail: 0, review: 0, error: 0 };
   let historyTotal = 0;
@@ -149,7 +197,13 @@
   let historySearchTimer = null;
   let historyListError = "";
   let historyLoadedOnce = false;
+  let lastHistorySignature = "";
   let livePendingUpdate = false;
+  let historyBatchMode = false;
+  let selectedBatchIds = new Set();
+  let pendingDeleteFolders = [];
+  let pendingDeleteSource = ""; // "panel" | "banner"
+  let historyDeleting = false;
   let historyCollapsed = (() => {
     try { return localStorage.getItem(COLLAPSE_STORAGE_KEY) === "1"; }
     catch { return false; }
@@ -331,7 +385,8 @@
     const idx = historyItems.findIndex((item) => item.folder_name === selectedHistoryId);
     historyPrevBtn.disabled = idx <= 0;
     historyNextBtn.disabled = idx < 0 || idx >= historyItems.length - 1;
-    historyOpenFolderBtn.disabled = !selectedHistoryId;
+    historyOpenFolderBtn.disabled = !selectedHistoryId || historyDeleting;
+    historyDeleteBtn.disabled = !selectedHistoryId || historyDeleting;
     historyBackToLiveBtn.classList.toggle("has-live-update", livePendingUpdate);
     historyBackToLiveBtn.textContent = livePendingUpdate ? "有新结果 · 返回实时" : "返回实时检测";
   }
@@ -476,9 +531,10 @@
     } else if (!detail && res) {
       const counts = new Map();
       for (const finding of res.findings || []) {
-        counts.set(finding.kind, (counts.get(finding.kind) || 0) + 1);
+        const label = findingLabel(finding);
+        counts.set(label, (counts.get(label) || 0) + 1);
       }
-      const found = Array.from(counts, ([key, count]) => `${findingNames[key] || key} ${count}`).join(" · ");
+      const found = Array.from(counts, ([label, count]) => `${label} ${count}`).join(" · ");
       const timing = Number.isFinite(res.after_last_frame_ms)
         ? `末帧至判定 ${Math.round(res.after_last_frame_ms)} ms`
         : (Number.isFinite(res.inspection_ms) ? `检测耗时 ${Math.round(res.inspection_ms)} ms` : "");
@@ -585,16 +641,28 @@
     ctx.font = `600 ${Math.max(13, 11 * unit)}px "Microsoft YaHei", sans-serif`;
 
     const drawRef = viewMode === "compare" ? showRefOverlay.checked : showCurrentRefOverlay.checked;
+    const drawOrder = findings.map((_, idx) => idx).sort((a, b) => {
+      const rank = (index) => {
+        if (selectedCompareKey === `f:${index}`) return 3;
+        const k = findings[index].kind;
+        if (k === "ok") return 0;
+        if (k === "review") return 1;
+        return 2;
+      };
+      return rank(a) - rank(b) || a - b;
+    });
 
-    for (let idx = 0; idx < findings.length; idx += 1) {
+    for (const idx of drawOrder) {
       const finding = findings[idx];
       const [cx, cy] = finding.center;
       const ok = finding.kind === "ok";
-      const missing = finding.kind === "missing";
+      const review = finding.kind === "review";
+      const unaligned = review && finding.suspect_kind === "unaligned";
+      const refOnly = isReferenceOnlyFinding(finding);
       const key = `f:${idx}`;
       const highlighted = selectedCompareKey === key;
 
-      if (drawRef && !missing && finding.reference_contours?.length && finding.reference_center) {
+      if (drawRef && !refOnly && finding.reference_contours?.length && finding.reference_center) {
         const [rx] = finding.reference_center;
         const refContours = unwrapContours(finding.reference_contours, rx, width);
         ctx.lineWidth = Math.max(1.5, (highlighted ? 2.4 : 1.5) * unit);
@@ -604,41 +672,48 @@
       const contours = unwrapContours(finding.contours, cx, width);
       const points = contours.flat();
       ctx.lineWidth = Math.max(1.5, (highlighted ? 2.6 : 1.6) * unit);
-      if (!missing) {
-        drawPolygons(
-          ctx,
-          contours,
-          shifts,
-          ok ? "#60f2a7" : "#ff555f",
-          ok ? "#19ba7060" : "#ff555f40",
-          false,
-          unit,
-        );
+      if (!refOnly) {
+        const stroke = ok ? "#60f2a7" : (review ? "#efc36c" : "#ff555f");
+        const fill = ok ? "#19ba7060" : (review ? "#efc36c38" : "#ff555f40");
+        drawPolygons(ctx, contours, shifts, stroke, fill, false, unit);
+      } else if (review) {
+        drawPolygons(ctx, contours, shifts, "#efc36c", "#efc36c1c", true, unit);
       }
 
-      if (!ok || highlighted) {
+      if ((!ok && !unaligned) || highlighted) {
         const margin = (highlighted ? 6 : 3) * unit;
         const left0 = (points.length ? Math.min(...points.map((p) => p[0])) : cx - 5 * unit) - margin;
         const right0 = (points.length ? Math.max(...points.map((p) => p[0])) : cx + 5 * unit) + margin;
         const top = (points.length ? Math.min(...points.map((p) => p[1])) : cy - 5 * unit) - margin;
         const bottom = (points.length ? Math.max(...points.map((p) => p[1])) : cy + 5 * unit) + margin;
-        ctx.strokeStyle = highlighted ? "#ffe066" : "#ff555f";
+        ctx.strokeStyle = highlighted ? "#ffe066" : (review ? "#efc36c" : "#ff555f");
         ctx.lineWidth = Math.max(1.8, (highlighted ? 2.4 : 1.6) * unit);
         for (const shift of shifts) {
           const left = left0 + shift;
           const right = right0 + shift;
           if (right < 0 || left >= width) continue;
-          if (missing) ctx.setLineDash([4 * unit, 3 * unit]);
+          if (refOnly) ctx.setLineDash([4 * unit, 3 * unit]);
           ctx.strokeRect(left, top, right - left, bottom - top);
           ctx.setLineDash([]);
         }
       }
 
       const indexPrefix = finding.template_index ? `#${finding.template_index}` : "";
-      if (!ok) {
-        const label = [indexPrefix, findingNames[finding.kind] || finding.kind].filter(Boolean).join(" ");
+      if (unaligned) {
+        const confTag = finding.low_confidence && Number.isFinite(finding.score)
+          ? ` ${(finding.score * 100).toFixed(0)}%`
+          : "";
+        drawLabel(ctx, `#${idx + 1}${confTag}`, cx, cy, width, height, unit, "#f6d58f");
+      } else if (review) {
+        const confTag = finding.low_confidence && Number.isFinite(finding.score)
+          ? `${(finding.score * 100).toFixed(1)}%`
+          : "";
+        const label = [indexPrefix, findingLabel(finding), confTag].filter(Boolean).join(" ");
+        drawLabel(ctx, label, cx, cy, width, height, unit, "#f6d58f");
+      } else if (!ok) {
+        const label = [indexPrefix, findingLabel(finding)].filter(Boolean).join(" ");
         drawLabel(ctx, label, cx, cy, width, height, unit, "#ff878e");
-      } else if (viewMode === "compare" && indexPrefix) {
+      } else if ((viewMode === "compare" || res?.status === "review") && indexPrefix) {
         drawLabel(ctx, indexPrefix, cx, cy, width, height, unit, "#88f7be");
       }
     }
@@ -784,34 +859,46 @@
     const pid = activePipeId();
     const findings = res?.pipe_id === pid ? (res.findings || []) : [];
 
+    const okCount = findings.filter((f) => f.kind === "ok").length;
+    const reviewCount = findings.filter((f) => f.kind === "review").length;
+    const defectCount = findings.length - okCount - reviewCount;
+    const summaryCounts = reviewCount > 0
+      ? [
+          okCount > 0 ? `合格 ${okCount}` : "",
+          `待复核 ${reviewCount}`,
+          defectCount > 0 ? `异常 ${defectCount}` : "",
+        ].filter(Boolean).join(" · ")
+      : `合格 ${okCount} · 异常 ${defectCount}`;
+
     if (viewMode === "current") {
       if (!findings.length) {
         compareDrawer.hidden = true;
         return;
       }
       compareDrawer.hidden = false;
-      const okCount = findings.filter((f) => f.kind === "ok").length;
-      const defectCount = findings.length - okCount;
-      if (autoOpen) compareDrawer.open = historyMode && defectCount > 0;
+      if (autoOpen) compareDrawer.open = res?.status === "review" || (historyMode && defectCount > 0);
       compareDrawerTitle.textContent = historyMode ? "历史检测孔洞明细" : "本次检测孔洞明细";
-      compareDrawerSummary.textContent = `合格 ${okCount} · 异常 ${defectCount} · 点击行定位`;
+      compareDrawerSummary.textContent = `${summaryCounts} · 点击行定位`;
     } else {
       // Compare mode
       if (!findings.length) {
         compareDrawer.hidden = false;
         if (autoOpen) compareDrawer.open = true;
         compareDrawerTitle.textContent = historyMode ? "模板与历史孔洞对比" : "模板与本次孔洞对比";
-        compareDrawerSummary.textContent = res?.status === "review"
-          ? `待复核：${res.reason || ""}`
-          : (res?.status === "error" ? `检测失败：${res.reason || ""}` : "暂无分割对比数据");
+        if (res?.status === "review") {
+          const legacyHint = res.hole_count > 0 ? "（该旧记录未保存分割轮廓）" : "";
+          compareDrawerSummary.textContent = `待复核：${res.reason || ""}${legacyHint}`;
+        } else {
+          compareDrawerSummary.textContent = res?.status === "error"
+            ? `检测失败：${res.reason || ""}`
+            : "暂无分割对比数据";
+        }
         return;
       }
       compareDrawer.hidden = false;
       if (autoOpen) compareDrawer.open = true;
-      const okCount = findings.filter((f) => f.kind === "ok").length;
-      const defectCount = findings.length - okCount;
       compareDrawerTitle.textContent = historyMode ? "模板与历史孔洞逐孔对比" : "模板与本次孔洞逐孔对比";
-      compareDrawerSummary.textContent = `合格 ${okCount} · 异常 ${defectCount} · 点击行同步定位`;
+      compareDrawerSummary.textContent = `${summaryCounts} · 点击行同步定位`;
     }
 
     const headRow = document.createElement("tr");
@@ -827,7 +914,12 @@
       const tr = document.createElement("tr");
       if (selectedCompareKey === key) tr.classList.add("selected");
       const ok = finding.kind === "ok";
-      const holeLabel = finding.template_index ? `#${finding.template_index}` : (finding.kind === "extra" ? "新增" : `#${idx + 1}`);
+      const review = finding.kind === "review";
+      const holeLabel = finding.template_index
+        ? `#${finding.template_index}`
+        : (finding.kind === "extra" || finding.suspect_kind === "extra"
+          ? "新增"
+          : (finding.suspect_kind === "ambiguous" ? "冲突" : `#${idx + 1}`));
       const refArea = Number.isFinite(finding.reference_area) ? `${Math.round(finding.reference_area)} px²` : "—";
       let curArea = "—";
       if (Number.isFinite(finding.area)) {
@@ -845,8 +937,8 @@
         const td = document.createElement("td");
         if (i === 1) {
           const badge = document.createElement("span");
-          badge.className = `compare-badge ${ok ? "ok" : "defect"}`;
-          badge.textContent = findingNames[finding.kind] || finding.kind;
+          badge.className = `compare-badge ${ok ? "ok" : (review ? "review" : "defect")}`;
+          badge.textContent = findingLabel(finding);
           td.appendChild(badge);
         } else {
           td.textContent = value;
@@ -1068,7 +1160,202 @@
 
   // ---------- History Panel Logic ----------
 
+  function computeHistorySignature(total, filtered, counts, items) {
+    return JSON.stringify([
+      total,
+      filtered,
+      counts.pass || 0,
+      counts.fail || 0,
+      counts.review || 0,
+      counts.error || 0,
+      items.map((it) => [
+        it.folder_name,
+        it.pipe_id,
+        it.status,
+        it.template_name,
+        it.hole_count,
+        it.review_count || 0,
+        it.defect_count || 0,
+        Boolean(it.has_image),
+        it.reason,
+        it.captured_at,
+        it.inspected_at,
+      ]),
+    ]);
+  }
+
+  function updateBatchControls() {
+    historyBatchBtn.setAttribute("aria-pressed", String(historyBatchMode));
+    historyBatchBtn.disabled = historyDeleting || (historyTotal === 0 && !historyBatchMode);
+    historyBatchBar.hidden = !historyBatchMode;
+    if (!historyBatchMode) return;
+    const visibleIds = historyItems.map((it) => it.folder_name);
+    const visibleSelected = visibleIds.filter((id) => selectedBatchIds.has(id)).length;
+    const totalSelected = selectedBatchIds.size;
+    historySelectedCount.textContent = `已选 ${totalSelected} 条`;
+    historySelectAll.disabled = !visibleIds.length || historyDeleting;
+    historySelectAll.checked = visibleIds.length > 0 && visibleSelected === visibleIds.length;
+    historySelectAll.indeterminate = visibleSelected > 0 && visibleSelected < visibleIds.length;
+    historyBatchDeleteBtn.disabled = totalSelected === 0 || historyDeleting;
+    historyBatchCancelBtn.disabled = historyDeleting;
+  }
+
+  function closeHistoryDeleteConfirm() {
+    pendingDeleteFolders = [];
+    pendingDeleteSource = "";
+    historyDeleteConfirm.hidden = true;
+    historyBannerDeleteConfirm.hidden = true;
+  }
+
+  function setHistoryBatchMode(enabled) {
+    historyBatchMode = Boolean(enabled);
+    if (!historyBatchMode) {
+      selectedBatchIds.clear();
+      if (pendingDeleteSource === "panel") closeHistoryDeleteConfirm();
+    }
+    updateBatchControls();
+    renderHistoryList();
+  }
+
+  function buildDeleteConfirmMessage(folderNames) {
+    const idSet = new Set(folderNames);
+    const pipeIds = new Set(folderNames);
+    for (const item of historyItems) {
+      if (idSet.has(item.folder_name) && item.pipe_id) pipeIds.add(item.pipe_id);
+    }
+    if (historyRecord && idSet.has(historyRecord.folder_name) && historyRecord.pipe_id) {
+      pipeIds.add(historyRecord.pipe_id);
+    }
+    const touchesTemplate = Boolean(
+      settings?.templates?.some((t) => pipeIds.has(t.pipe_id)),
+    );
+    const templateNote = touchesTemplate ? "（已录入的模板不受影响）" : "";
+    if (folderNames.length === 1) {
+      const target = folderNames[0];
+      const item = historyItems.find((it) => it.folder_name === target);
+      const label = item?.pipe_id || (historyRecord?.folder_name === target ? historyRecord.pipe_id : target);
+      return `确认删除历史记录「${label}」？将同时删除该批次目录及图像文件，删除后不可恢复。${templateNote}`;
+    }
+    return `确认删除已选的 ${folderNames.length} 条历史记录？将同时删除对应批次目录及图像文件，删除后不可恢复。${templateNote}`;
+  }
+
+  function promptDeleteHistory(folderNames, source = "panel") {
+    const names = Array.from(new Set((folderNames || []).filter(Boolean)));
+    if (!names.length || historyDeleting) return;
+    pendingDeleteFolders = names;
+    pendingDeleteSource = source;
+    const message = buildDeleteConfirmMessage(names);
+    if (source === "banner") {
+      historyDeleteConfirm.hidden = true;
+      historyBannerDeleteText.textContent = message;
+      historyBannerDeleteConfirm.hidden = false;
+      historyBannerConfirmDeleteBtn.disabled = false;
+      historyBannerCancelDeleteBtn.disabled = false;
+    } else {
+      historyBannerDeleteConfirm.hidden = true;
+      historyDeleteConfirmText.textContent = message;
+      historyDeleteConfirm.hidden = false;
+      historyConfirmDeleteBtn.disabled = false;
+      historyCancelDeleteBtn.disabled = false;
+    }
+  }
+
+  async function executeDeleteHistory() {
+    if (historyDeleting || !pendingDeleteFolders.length) return;
+    const targets = [...pendingDeleteFolders];
+    historyDeleting = true;
+    historyConfirmDeleteBtn.disabled = true;
+    historyCancelDeleteBtn.disabled = true;
+    historyBannerConfirmDeleteBtn.disabled = true;
+    historyBannerCancelDeleteBtn.disabled = true;
+    updateBatchControls();
+    updateHistoryBanner();
+
+    const targetSet = new Set(targets);
+    let nextFolderToView = "";
+    const deletingCurrent = historyMode && targetSet.has(selectedHistoryId);
+    if (deletingCurrent) {
+      const curIdx = historyItems.findIndex((it) => it.folder_name === selectedHistoryId);
+      const remaining = historyItems.filter((it) => !targetSet.has(it.folder_name));
+      if (remaining.length) {
+        const after = curIdx >= 0
+          ? historyItems.slice(curIdx + 1).find((it) => !targetSet.has(it.folder_name))
+          : null;
+        const before = curIdx > 0
+          ? [...historyItems.slice(0, curIdx)].reverse().find((it) => !targetSet.has(it.folder_name))
+          : null;
+        nextFolderToView = (after || before || remaining[0]).folder_name;
+      }
+    }
+
+    try {
+      const body = targets.length === 1
+        ? { folder_name: targets[0] }
+        : { folder_names: targets };
+      const data = await api("/history/delete", body);
+      const deleted = Array.isArray(data.deleted) ? data.deleted : [];
+      const failed = Array.isArray(data.failed) ? data.failed : [];
+      const deletedSet = new Set(deleted.map((d) => d.folder_name));
+      for (const name of deletedSet) selectedBatchIds.delete(name);
+      closeHistoryDeleteConfirm();
+
+      if (failed.length && deleted.length) {
+        notifyToast(
+          "部分历史记录已删除",
+          `已删除 ${deleted.length} 条，${failed.length} 条失败：${failed[0].error}`,
+          "warn",
+        );
+      } else if (deleted.length === 1) {
+        notifyToast("已删除历史记录", deleted[0].pipe_id || deleted[0].folder_name, "success");
+      } else if (deleted.length > 1) {
+        notifyToast("已删除历史记录", `共删除 ${deleted.length} 条记录及批次目录。`, "success");
+      }
+
+      lastHistorySignature = "";
+      await refreshHistory({ silent: true, forceRender: true });
+      if (historyBatchMode && historyTotal === 0) {
+        historyBatchMode = false;
+        selectedBatchIds.clear();
+        updateBatchControls();
+      }
+      if (deletingCurrent && deletedSet.has(selectedHistoryId)) {
+        if (nextFolderToView && historyItems.some((it) => it.folder_name === nextFolderToView)) {
+          void selectHistoryRecord(nextFolderToView);
+        } else {
+          exitHistoryMode();
+        }
+      }
+    } catch (err) {
+      notifyToast("删除历史记录失败", err.message, "error");
+    } finally {
+      historyDeleting = false;
+      historyConfirmDeleteBtn.disabled = false;
+      historyCancelDeleteBtn.disabled = false;
+      historyBannerConfirmDeleteBtn.disabled = false;
+      historyBannerCancelDeleteBtn.disabled = false;
+      updateBatchControls();
+      updateHistoryBanner();
+    }
+  }
+
+  function createTrashIconSvg() {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.8");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", "M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6");
+    svg.appendChild(path);
+    return svg;
+  }
+
   function renderHistoryList() {
+    const prevScrollTop = historyListEl.scrollTop;
     historyPassCount.textContent = String(historyCounts.pass || 0);
     historyFailCount.textContent = String(historyCounts.fail || 0);
     historyReviewCount.textContent = String(historyCounts.review || 0);
@@ -1076,6 +1363,7 @@
     historyCount.textContent = historyFiltered !== historyTotal
       ? `${historyFiltered} / ${historyTotal} 条`
       : `${historyTotal} 条`;
+    updateBatchControls();
 
     historyListEl.replaceChildren();
     if (historyListError) {
@@ -1098,31 +1386,69 @@
 
     const fragment = document.createDocumentFragment();
     for (const item of historyItems) {
-      const card = document.createElement("button");
-      card.type = "button";
+      const card = document.createElement("div");
       card.className = "history-record-card";
       card.setAttribute("role", "option");
+      card.tabIndex = 0;
       card.dataset.folder = item.folder_name;
       card.dataset.status = item.status || "error";
 
       const isSelected = historyMode && selectedHistoryId === item.folder_name;
       const isLiveLatest = Boolean(livePipeId && item.pipe_id === livePipeId);
+      const isChecked = historyBatchMode && selectedBatchIds.has(item.folder_name);
       card.classList.toggle("selected", isSelected);
       card.classList.toggle("live-current", !historyMode && isLiveLatest);
-      card.setAttribute("aria-selected", String(isSelected));
+      card.classList.toggle("batch-checked", isChecked);
+      card.setAttribute("aria-selected", String(historyBatchMode ? isChecked : isSelected));
 
       const top = document.createElement("div");
       top.className = "history-card-top";
+      if (historyBatchMode) {
+        const check = document.createElement("input");
+        check.type = "checkbox";
+        check.className = "history-card-check";
+        check.checked = isChecked;
+        check.setAttribute("aria-label", `选择 ${item.pipe_id}`);
+        check.addEventListener("click", (event) => {
+          event.stopPropagation();
+          if (check.checked) selectedBatchIds.add(item.folder_name);
+          else selectedBatchIds.delete(item.folder_name);
+          card.classList.toggle("batch-checked", check.checked);
+          card.setAttribute("aria-selected", String(check.checked));
+          updateBatchControls();
+        });
+        top.appendChild(check);
+      }
+
       const idSpan = document.createElement("span");
       idSpan.className = "history-card-id";
       idSpan.textContent = item.pipe_id;
       idSpan.title = item.pipe_id;
 
+      const topRight = document.createElement("div");
+      topRight.className = "history-card-top-right";
+
       const pill = document.createElement("span");
       const pillClass = historyPillLabels[item.status] ? item.status : "error";
       pill.className = `history-status-pill ${pillClass}`;
       pill.textContent = historyPillLabels[item.status] || statusLabels[item.status] || item.status;
-      top.append(idSpan, pill);
+      topRight.appendChild(pill);
+
+      if (!historyBatchMode) {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "history-card-delete-btn";
+        delBtn.title = `删除 ${item.pipe_id}`;
+        delBtn.setAttribute("aria-label", `删除历史记录 ${item.pipe_id}`);
+        delBtn.appendChild(createTrashIconSvg());
+        delBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          promptDeleteHistory([item.folder_name], "panel");
+        });
+        topRight.appendChild(delBtn);
+      }
+
+      top.append(idSpan, topRight);
 
       const meta = document.createElement("div");
       meta.className = "history-card-meta";
@@ -1146,6 +1472,13 @@
         const holeSpan = document.createElement("span");
         holeSpan.textContent = `${item.hole_count} 孔`;
         meta.appendChild(holeSpan);
+      }
+
+      if (item.status === "review" && item.review_count > 0 && item.defect_count === 0) {
+        const revSpan = document.createElement("span");
+        revSpan.className = "history-card-review";
+        revSpan.textContent = `复核 ${item.review_count}`;
+        meta.appendChild(revSpan);
       }
 
       if (isLiveLatest) {
@@ -1172,18 +1505,41 @@
         card.appendChild(reasonLine);
       }
 
-      card.addEventListener("click", () => {
+      const activateCard = () => {
+        if (historyBatchMode) {
+          if (selectedBatchIds.has(item.folder_name)) selectedBatchIds.delete(item.folder_name);
+          else selectedBatchIds.add(item.folder_name);
+          const nowChecked = selectedBatchIds.has(item.folder_name);
+          card.classList.toggle("batch-checked", nowChecked);
+          card.setAttribute("aria-selected", String(nowChecked));
+          const cb = card.querySelector(".history-card-check");
+          if (cb) cb.checked = nowChecked;
+          updateBatchControls();
+          return;
+        }
         void selectHistoryRecord(item.folder_name);
+      };
+
+      card.addEventListener("click", activateCard);
+      card.addEventListener("keydown", (event) => {
+        if (event.target !== card) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          activateCard();
+        }
       });
       fragment.appendChild(card);
     }
     historyListEl.appendChild(fragment);
+    historyListEl.scrollTop = prevScrollTop;
   }
 
-  async function refreshHistory({ silent = false } = {}) {
+  async function refreshHistory({ silent = false, background = false, forceRender = false } = {}) {
+    if (background && (historyRequestIsForeground || historyDeleting)) return;
     historyListController?.abort();
     const controller = new AbortController();
     historyListController = controller;
+    historyRequestIsForeground = !background;
     if (!silent) historyRefreshBtn.classList.add("spinning");
 
     const params = new URLSearchParams({ limit: "300" });
@@ -1193,20 +1549,40 @@
     try {
       const data = await api(`/history?${params}`, undefined, controller.signal);
       if (historyListController !== controller) return;
-      historyItems = Array.isArray(data.items) ? data.items : [];
-      historyCounts = data.counts || { pass: 0, fail: 0, review: 0, error: 0 };
-      historyTotal = Number(data.total || 0);
-      historyFiltered = Number(data.filtered ?? historyItems.length);
+      const nextItems = Array.isArray(data.items) ? data.items : [];
+      const nextCounts = data.counts || { pass: 0, fail: 0, review: 0, error: 0 };
+      const nextTotal = Number(data.total || 0);
+      const nextFiltered = Number(data.filtered ?? nextItems.length);
+      const signature = computeHistorySignature(nextTotal, nextFiltered, nextCounts, nextItems);
+      const changed = signature !== lastHistorySignature || Boolean(historyListError) || !historyLoadedOnce;
+
+      historyItems = nextItems;
+      historyCounts = nextCounts;
+      historyTotal = nextTotal;
+      historyFiltered = nextFiltered;
       historyListError = "";
       historyLoadedOnce = true;
-      renderHistoryList();
-      updateHistoryBanner();
+      lastHistorySignature = signature;
+
+      if (!historyStatusFilter && !historySearchQuery.trim() && selectedBatchIds.size) {
+        const present = new Set(historyItems.map((it) => it.folder_name));
+        for (const id of [...selectedBatchIds]) {
+          if (!present.has(id)) selectedBatchIds.delete(id);
+        }
+      }
+
+      if (changed || forceRender) {
+        renderHistoryList();
+        updateHistoryBanner();
+      }
     } catch (err) {
       if (err.name === "AbortError" || historyListController !== controller) return;
+      if (background && historyLoadedOnce) return;
       historyListError = err.message;
       renderHistoryList();
     } finally {
       if (historyListController === controller) {
+        historyRequestIsForeground = false;
         historyRefreshBtn.classList.remove("spinning");
       }
     }
@@ -1214,6 +1590,7 @@
 
   async function selectHistoryRecord(folderName) {
     if (!folderName) return;
+    if (pendingDeleteSource === "banner") closeHistoryDeleteConfirm();
     historyDetailController?.abort();
     const controller = new AbortController();
     historyDetailController = controller;
@@ -1247,6 +1624,7 @@
 
   function exitHistoryMode() {
     if (!historyMode) return;
+    if (pendingDeleteSource === "banner") closeHistoryDeleteConfirm();
     historyDetailController?.abort();
     historyMode = false;
     selectedHistoryId = "";
@@ -1281,7 +1659,7 @@
 
   // ---------- Live Result & Capture Sync ----------
 
-  async function watchLiveResult() {
+  async function watchLiveResult({ notifyNew = false } = {}) {
     liveWatchController?.abort();
     if (!livePipeId) return;
     const controller = new AbortController();
@@ -1300,17 +1678,20 @@
           updateViewerHeader();
           updateControls();
           drawOverlay();
-          renderCompareTable();
+          renderCompareTable(liveResult?.status === "review");
           if (viewMode === "compare") void ensureTemplateLoaded();
         }
       } while (liveResult?.status === "pending");
 
       if (liveResult && liveResult.status !== "pending") {
-        if (historyMode && wasPending) {
+        if (historyMode && (wasPending || notifyNew)) {
           livePendingUpdate = true;
           updateHistoryBanner();
         }
-        if (wasPending || !historyLoadedOnce) {
+        const syncKey = `${targetPipe}:${liveResult.status}`;
+        if (liveResult.status !== "template" &&
+            (wasPending || notifyNew || !historyLoadedOnce || lastHistorySyncedKey !== syncKey)) {
+          lastHistorySyncedKey = syncKey;
           void refreshHistory({ silent: true });
         }
       }
@@ -1374,13 +1755,13 @@
         updateHistoryBanner();
       }
       renderHistoryList();
-      if (changed) void watchLiveResult();
+      if (changed) void watchLiveResult({ notifyNew: hadPreviousLive });
       return;
     }
 
     renderCurrentSurface();
     renderHistoryList();
-    if (changed) void watchLiveResult();
+    if (changed) void watchLiveResult({ notifyNew: hadPreviousLive });
   }
 
   async function handleConsoleState(serverState) {
@@ -1392,20 +1773,33 @@
     if (serverState.output_path && serverState.output_path !== lastOutputPath) {
       const changedDir = Boolean(lastOutputPath);
       lastOutputPath = serverState.output_path;
-      if (changedDir) void refreshHistory({ silent: true });
+      if (changedDir) {
+        lastHistorySignature = "";
+        void refreshHistory({ silent: true, forceRender: true });
+      }
     }
     if (serverState.latest_unwrapped) {
       handleLiveCapture(serverState.latest_unwrapped);
     }
 
-    // A failed capture can have a verdict even when it produced no panorama.
     const attempt = serverState.save_pipe_id;
+    const phase = serverState.save_phase;
+    if (attempt && (phase === "completed" || phase === "failed")) {
+      const saveKey = `${attempt}:${phase}`;
+      if (saveKey !== lastCompletedSaveKey) {
+        lastCompletedSaveKey = saveKey;
+        void refreshHistory({ silent: true });
+      }
+    }
+
+    // A failed or skipped capture can have a verdict even when it produced no panorama.
     if (settings?.enabled && attempt && attempt !== livePipeId && attempt !== lastCheckedAttempt &&
-        ["raw_saving", "raw_saved", "completed", "failed"].includes(serverState.save_phase)) {
+        ["raw_saving", "raw_saved", "completed", "failed"].includes(phase)) {
       const displayed = livePipeId;
       try {
         const data = await api(`/result?${new URLSearchParams({ pipe: attempt })}`);
-        if (displayed === livePipeId && data.result?.status === "error") {
+        if (displayed === livePipeId &&
+            (data.result?.status === "error" || data.result?.status === "review")) {
           lastCheckedAttempt = attempt;
           liveWatchController?.abort();
           liveResult = data.result;
@@ -1507,7 +1901,7 @@
   }
 
   // History panel events
-  historyRefreshBtn.addEventListener("click", () => void refreshHistory());
+  historyRefreshBtn.addEventListener("click", () => void refreshHistory({ forceRender: true }));
   historyCollapseBtn.addEventListener("click", () => {
     historyCollapsed = true;
     applyHistoryCollapsed();
@@ -1521,6 +1915,25 @@
   historyPrevBtn.addEventListener("click", () => stepHistory(-1));
   historyNextBtn.addEventListener("click", () => stepHistory(1));
   historyOpenFolderBtn.addEventListener("click", () => void openHistoryFolder());
+  historyDeleteBtn.addEventListener("click", () => {
+    if (selectedHistoryId) promptDeleteHistory([selectedHistoryId], "banner");
+  });
+  historyBatchBtn.addEventListener("click", () => setHistoryBatchMode(!historyBatchMode));
+  historyBatchCancelBtn.addEventListener("click", () => setHistoryBatchMode(false));
+  historySelectAll.addEventListener("change", () => {
+    for (const item of historyItems) {
+      if (historySelectAll.checked) selectedBatchIds.add(item.folder_name);
+      else selectedBatchIds.delete(item.folder_name);
+    }
+    renderHistoryList();
+  });
+  historyBatchDeleteBtn.addEventListener("click", () => {
+    promptDeleteHistory([...selectedBatchIds], "panel");
+  });
+  historyConfirmDeleteBtn.addEventListener("click", () => void executeDeleteHistory());
+  historyCancelDeleteBtn.addEventListener("click", closeHistoryDeleteConfirm);
+  historyBannerConfirmDeleteBtn.addEventListener("click", () => void executeDeleteHistory());
+  historyBannerCancelDeleteBtn.addEventListener("click", closeHistoryDeleteConfirm);
 
   for (const btn of historyFilterButtons) {
     btn.addEventListener("click", () => {
@@ -1530,14 +1943,14 @@
         b.classList.toggle("active", active);
         b.setAttribute("aria-selected", String(active));
       }
-      void refreshHistory();
+      void refreshHistory({ forceRender: true });
     });
   }
 
   historySearchInput.addEventListener("input", () => {
     historySearchQuery = historySearchInput.value;
     window.clearTimeout(historySearchTimer);
-    historySearchTimer = window.setTimeout(() => void refreshHistory({ silent: true }), 180);
+    historySearchTimer = window.setTimeout(() => void refreshHistory({ silent: true, forceRender: true }), 180);
   });
 
   historyPanel.addEventListener("keydown", (event) => {
@@ -1549,9 +1962,17 @@
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
       if (historyMode) stepHistory(-1);
-    } else if (event.key === "Escape" && historyMode) {
-      event.preventDefault();
-      exitHistoryMode();
+    } else if (event.key === "Escape") {
+      if (pendingDeleteFolders.length) {
+        event.preventDefault();
+        closeHistoryDeleteConfirm();
+      } else if (historyBatchMode) {
+        event.preventDefault();
+        setHistoryBatchMode(false);
+      } else if (historyMode) {
+        event.preventDefault();
+        exitHistoryMode();
+      }
     }
   });
 
@@ -1647,7 +2068,7 @@
     }
   });
 
-  // Initial bootstrap
+  // Initial bootstrap & automatic background sync
   applyHistoryCollapsed();
   api().then((data) => {
     showSettings(data.state, data.mode);
@@ -1657,6 +2078,18 @@
     showStatus();
   });
   void refreshHistory({ silent: true });
+
+  window.setInterval(() => {
+    if (!root.hidden && !document.hidden) {
+      void refreshHistory({ silent: true, background: true });
+    }
+  }, HISTORY_AUTO_REFRESH_MS);
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !root.hidden) {
+      void refreshHistory({ silent: true, background: true });
+    }
+  });
 
   const initialServerState = window.consoleBus?.getServerState?.();
   if (initialServerState) {

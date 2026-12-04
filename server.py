@@ -277,6 +277,28 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
                     raise RuntimeError("打开目录仅支持 Windows")
                 self.send_json({"ok": True, "path": str(folder)})
                 return
+            if path == "/api/inspection/history/delete":
+                service_state = SERVICE.get_state()
+                save_phase = str(service_state.get("save_phase") or "")
+                active_save = (
+                    str(service_state.get("save_pipe_id") or "")
+                    if save_phase not in ("", "idle", "completed", "failed")
+                    else ""
+                )
+                output_dir = SERVICE.output_dir(create=False)
+                folder_names = body.get("folder_names")
+                if folder_names is not None:
+                    outcome = INSPECTION.delete_history_batch(
+                        output_dir, folder_names, active_save_pipe_id=active_save
+                    )
+                    self.send_json({"ok": True, **outcome})
+                else:
+                    folder_name = body.get("folder_name") or body.get("pipe_id") or ""
+                    removed = INSPECTION.delete_history(
+                        output_dir, folder_name, active_save_pipe_id=active_save
+                    )
+                    self.send_json({"ok": True, "deleted": [removed], "failed": []})
+                return
             if path == "/api/refresh":
                 count = SERVICE.refresh_devices(quiet=False)
                 self.send_json({"ok": True, "device_count": count, "state": SERVICE.get_state()})

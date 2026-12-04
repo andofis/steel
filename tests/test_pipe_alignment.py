@@ -124,10 +124,16 @@ class InspectPipeTest(unittest.TestCase):
         self.assertEqual(new_opening['status'], 'fail', new_opening['reason'])
         self.assertEqual([f['kind'] for f in new_opening['findings'] if f['kind'] != 'ok'], ['extra'])
 
-    def assertReview(self, result, reason):
+    def assertReview(self, result, reason, *, empty_findings=False):
         self.assertEqual(result['status'], 'review', result)
         self.assertIn(reason, result['reason'].lower())
-        self.assertEqual(result['findings'], [])
+        if empty_findings:
+            self.assertEqual(result['findings'], [])
+        else:
+            self.assertFalse(
+                any(f['kind'] in {'missing', 'extra', 'shifted', 'size', 'shape'} for f in result['findings']),
+                result['findings'],
+            )
 
     def test_flip_roll_axial_and_different_cuts_and_grids(self):
         template = pipe(cut=250, wrap_contours=True)
@@ -243,7 +249,9 @@ class InspectPipeTest(unittest.TestCase):
                  (pipe(axial=.07), dict(max_axial_pct=5), '轴向偏移')]
         for sample, tolerances, reason in cases:
             with self.subTest(reason=reason):
-                self.assertReview(inspect_pipe(pipe(cut=800), sample, tolerances), reason)
+                result = inspect_pipe(pipe(cut=800), sample, tolerances)
+                self.assertReview(result, reason)
+                self.assertEqual(Counter(f['kind'] for f in result['findings']), {'ok': len(CENTERS)})
 
     def test_axial_coordinates_do_not_wrap(self):
         sample = pipe()
@@ -260,6 +268,10 @@ class InspectPipeTest(unittest.TestCase):
         centers = CENTERS[:-1] + [(.903, .985)]
         result = inspect_pipe(pipe(centers), pipe(CENTERS[:-1], axial=.02), {})
         self.assertReview(result, '未覆盖')
+        self.assertEqual(Counter(f['kind'] for f in result['findings']), {'ok': 7, 'review': 1})
+        flagged = next(f for f in result['findings'] if f['kind'] == 'review')
+        self.assertEqual(flagged['suspect_kind'], 'out_of_range')
+        self.assertEqual(flagged['template_index'], 8)
 
     def test_orientation_and_nearly_repeated_poses_require_review(self):
         symmetric = [(0.1, 0.17), (0.27, 0.34), (.32, .45)]
@@ -267,7 +279,11 @@ class InspectPipeTest(unittest.TestCase):
         repeated = [(x, .3 + i * .0002) for i, x in enumerate([.08, .19, .30, .41, .52, .63])]
         for centers in (symmetric, repeated):
             with self.subTest(centers=centers):
-                self.assertReview(inspect_pipe(pipe(centers), pipe(centers), {}), '无法确定唯一')
+                result = inspect_pipe(pipe(centers), pipe(centers), {})
+                self.assertReview(result, '无法确定唯一')
+                self.assertEqual(len(result['findings']), len(centers))
+                self.assertTrue(all(f['kind'] == 'review' and f['suspect_kind'] == 'unaligned'
+                                    for f in result['findings']))
 
     def test_insufficient_consensus_never_becomes_defect_findings(self):
         cases = [pipe([]), pipe(CENTERS[:2]),
@@ -278,11 +294,20 @@ class InspectPipeTest(unittest.TestCase):
                 result = inspect_pipe(pipe(), sample, {})
                 self.assertReview(result, '对齐')
                 self.assertIsNone(result['alignment'])
+                self.assertEqual(len(result['findings']), len(sample['holes']))
+                self.assertTrue(all(f['kind'] == 'review' and f['suspect_kind'] == 'unaligned'
+                                    for f in result['findings']))
 
     def test_competing_shifted_candidates_require_review(self):
         sample = pipe(CENTERS[:-1])
         sample['holes'].extend(pipe([(.892, .892), (.914, .892)])['holes'])
-        self.assertReview(inspect_pipe(pipe(), sample, {}), '对应关系')
+        result = inspect_pipe(pipe(), sample, {})
+        self.assertReview(result, '对应关系')
+        self.assertEqual(Counter(f['kind'] for f in result['findings']), {'ok': 7, 'review': 3})
+        self.assertEqual(
+            Counter(f['suspect_kind'] for f in result['findings'] if f['kind'] == 'review'),
+            {'ambiguous_ref': 1, 'ambiguous': 2},
+        )
 
     def test_weak_sample_matches_can_corroborate_geometry_but_do_not_anchor(self):
         template, sample = pipe(), pipe()
@@ -294,19 +319,34 @@ class InspectPipeTest(unittest.TestCase):
         self.assertEqual(result['alignment']['inliers'], 7)
 
         sample['holes'][0]['area'] *= 1.6
-        self.assertReview(inspect_pipe(template, sample, {}), '置信度不足')
+        weak_size = inspect_pipe(template, sample, {})
+        self.assertReview(weak_size, '置信度不足')
+        self.assertEqual(Counter(f['kind'] for f in weak_size['findings']), {'ok': 7, 'review': 1})
+        flagged = next(f for f in weak_size['findings'] if f['kind'] == 'review')
+        self.assertEqual(flagged['suspect_kind'], 'size')
+        self.assertTrue(flagged['low_confidence'])
+        self.assertEqual(flagged['template_index'], 1)
         for hole in sample['holes']:
             hole['score'] = .2
         result = inspect_pipe(template, sample, {})
         self.assertReview(result, '置信度')
         self.assertIsNone(result['alignment'])
+        self.assertEqual(len(result['findings']), len(CENTERS))
+        self.assertTrue(all(f['low_confidence'] for f in result['findings']))
 
     def test_a_weak_unmatched_detection_cannot_establish_an_extra_hole(self):
         sample = pipe()
         extra = pipe([(.32, .73)])['holes'][0]
         extra['score'] = .28
         sample['holes'].append(extra)
-        self.assertReview(inspect_pipe(pipe(), sample, {}), '未匹配孔洞的置信度不足')
+        result = inspect_pipe(pipe(), sample, {})
+        self.assertReview(result, '未匹配孔洞的置信度不足')
+        self.assertEqual(Counter(f['kind'] for f in result['findings']), {'ok': 8, 'review': 1})
+        flagged = next(f for f in result['findings'] if f['kind'] == 'review')
+        self.assertEqual(flagged['suspect_kind'], 'extra')
+        self.assertTrue(flagged['low_confidence'])
+        self.assertEqual(flagged['center'], extra['center'])
+        self.assertEqual(flagged['contours'], extra['contours'])
 
     def test_sparse_contours_report_skipped_shape(self):
         sample = pipe()
@@ -331,17 +371,17 @@ class InspectPipeTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     validate_tolerances(bad)
-                self.assertReview(inspect_pipe(pipe(), pipe(), bad), '检测阈值')
+                self.assertReview(inspect_pipe(pipe(), pipe(), bad), '检测阈值', empty_findings=True)
 
     def test_invalid_geometry_requires_review(self):
         for name, value in (('height', True), ('width', 1), ('cut_x', 1000), ('holes', None)):
             with self.subTest(name=name):
                 sample = pipe()
                 sample[name] = value
-                self.assertReview(inspect_pipe(pipe(), sample, {}), '待检钢管')
+                self.assertReview(inspect_pipe(pipe(), sample, {}), '待检钢管', empty_findings=True)
         sample = pipe()
         sample['holes'][0]['center'][1] = float('nan')
-        self.assertReview(inspect_pipe(pipe(), sample, {}), '待检钢管')
+        self.assertReview(inspect_pipe(pipe(), sample, {}), '待检钢管', empty_findings=True)
 
 
 if __name__ == '__main__':

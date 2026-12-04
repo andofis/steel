@@ -351,7 +351,7 @@
             </div>
             <div class="inspection-history-head-actions">
               <span class="count-pill" id="pipeHistoryCount">0 条</span>
-              <button type="button" class="history-icon-btn" id="pipeHistoryRefreshBtn" title="刷新历史检测记录" aria-label="刷新历史检测记录">
+              <button type="button" class="history-icon-btn" id="pipeHistoryRefreshBtn" title="立即刷新历史检测记录（已自动更新）" aria-label="刷新历史检测记录">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 4v5h5M4 13a8.1 8.1 0 0 0 15.5 2M20 20v-5h-5"/></svg>
               </button>
               <button type="button" class="history-icon-btn" id="pipeHistoryCollapseBtn" title="收起历史面板" aria-label="收起历史面板">
@@ -382,6 +382,26 @@
 
           <div class="inspection-history-search-wrap">
             <input type="search" id="pipeHistorySearch" placeholder="搜索批次号、模板名、原因..." autocomplete="off" aria-label="搜索历史检测记录">
+            <button type="button" class="history-batch-toggle" id="pipeHistoryBatchBtn" aria-pressed="false" title="批量选择并删除历史记录">批量</button>
+          </div>
+
+          <div class="inspection-history-batchbar" id="pipeHistoryBatchBar" hidden>
+            <label class="history-batch-selectall">
+              <input type="checkbox" id="pipeHistorySelectAll">
+              <span id="pipeHistorySelectedCount">已选 0 条</span>
+            </label>
+            <div class="history-batch-actions">
+              <button type="button" class="history-danger-btn" id="pipeHistoryBatchDeleteBtn" disabled>删除所选</button>
+              <button type="button" id="pipeHistoryBatchCancelBtn">完成</button>
+            </div>
+          </div>
+
+          <div class="history-delete-confirm" id="pipeHistoryDeleteConfirm" hidden>
+            <p id="pipeHistoryDeleteConfirmText"></p>
+            <div>
+              <button type="button" class="history-danger-btn" id="pipeHistoryConfirmDeleteBtn">确认删除</button>
+              <button type="button" id="pipeHistoryCancelDeleteBtn">取消</button>
+            </div>
           </div>
 
           <div class="inspection-history-list" id="pipeHistoryList" role="listbox" aria-label="历史检测列表">
@@ -426,7 +446,16 @@
               <button type="button" id="pipeHistoryPrevBtn" title="上一条（更新）">‹ 上一条</button>
               <button type="button" id="pipeHistoryNextBtn" title="下一条（更早）">下一条 ›</button>
               <button type="button" id="pipeHistoryOpenFolderBtn" title="在资源管理器中打开该批次目录">打开目录</button>
+              <button type="button" class="history-danger-btn" id="pipeHistoryDeleteBtn" title="删除该历史检测记录及批次目录">删除记录</button>
               <button type="button" class="history-banner-live-btn" id="pipeHistoryBackToLiveBtn">返回实时检测</button>
+            </div>
+          </div>
+
+          <div class="history-banner-delete-confirm" id="pipeHistoryBannerDeleteConfirm" hidden>
+            <span id="pipeHistoryBannerDeleteText"></span>
+            <div class="history-banner-actions">
+              <button type="button" class="history-danger-btn" id="pipeHistoryBannerConfirmDeleteBtn">确认删除</button>
+              <button type="button" id="pipeHistoryBannerCancelDeleteBtn">取消</button>
             </div>
           </div>
 
@@ -493,6 +522,7 @@
 
           <div class="inspection-legend" aria-label="掩膜图例">
             <span class="legend-ok">合格孔</span>
+            <span class="legend-review">待复核孔</span>
             <span class="legend-defect">异常孔</span>
             <span class="legend-missing">漏孔位置</span>
             <span class="legend-template">模板参考轮廓</span>

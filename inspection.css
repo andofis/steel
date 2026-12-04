@@ -245,9 +245,14 @@
 
 .inspection-history-search-wrap {
   flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .inspection-history-search-wrap input {
+  flex: 1 1 auto;
+  min-width: 0;
   width: 100%;
   height: 31px;
   padding: 0 10px;
@@ -257,6 +262,121 @@
   color: var(--text);
   font-size: 11px;
   outline: 0;
+}
+
+.history-batch-toggle {
+  flex: 0 0 auto;
+  height: 31px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: #0c181d;
+  color: #8ca6af;
+  font-size: 11px;
+  white-space: nowrap;
+  transition: 130ms ease;
+}
+
+.history-batch-toggle:enabled:hover {
+  border-color: var(--line-strong);
+  color: var(--accent-strong);
+  background: #102128;
+}
+
+.history-batch-toggle[aria-pressed="true"] {
+  border-color: rgba(239, 195, 108, 0.45);
+  background: rgba(239, 195, 108, 0.14);
+  color: #f6d58f;
+  font-weight: 600;
+}
+
+.inspection-history-batchbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid rgba(239, 195, 108, 0.28);
+  border-radius: 6px;
+  background: rgba(24, 29, 27, 0.72);
+  font-size: 11px;
+}
+
+.history-batch-selectall {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #c5d9df;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.history-batch-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.history-batch-actions button,
+.history-delete-confirm button {
+  height: 25px;
+  padding: 0 8px;
+  border: 1px solid rgba(132, 180, 192, 0.25);
+  border-radius: 4px;
+  background: #0c181d;
+  color: #b5cbd1;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.history-batch-actions button:enabled:hover,
+.history-delete-confirm button:enabled:hover {
+  border-color: var(--line-strong);
+  color: var(--accent-strong);
+}
+
+.history-batch-actions button:disabled,
+.history-delete-confirm button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.inspection-view .history-danger-btn {
+  border-color: rgba(255, 107, 120, 0.36);
+  background: #27161a;
+  color: #ffb2b9;
+}
+
+.inspection-view .history-danger-btn:enabled:hover {
+  border-color: rgba(255, 107, 120, 0.72);
+  background: #361b21;
+  color: #ffd5d9;
+}
+
+.history-delete-confirm {
+  flex: 0 0 auto;
+  display: grid;
+  gap: 7px;
+  padding: 9px 10px;
+  border: 1px solid rgba(255, 107, 120, 0.4);
+  border-radius: 6px;
+  background: rgba(45, 20, 25, 0.8);
+}
+
+.history-delete-confirm p {
+  margin: 0;
+  color: #ffd0d5;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.history-delete-confirm > div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .inspection-history-search-wrap input::placeholder {
@@ -302,7 +422,60 @@
   border-radius: 7px;
   background: #0b161c;
   text-align: left;
+  cursor: pointer;
+  user-select: none;
   transition: border-color 140ms ease, background 140ms ease;
+}
+
+.history-record-card.batch-checked {
+  border-color: rgba(255, 107, 120, 0.48);
+  background:
+    linear-gradient(90deg, rgba(255, 107, 120, 0.1), transparent 82%),
+    #11181e;
+}
+
+.history-card-top-right {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.history-card-check {
+  flex: 0 0 auto;
+  cursor: pointer;
+}
+
+.history-card-delete-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: #6d858e;
+  opacity: 0;
+  transition: opacity 120ms ease, color 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+
+.history-card-delete-btn svg {
+  width: 12px;
+  height: 12px;
+}
+
+.history-record-card:hover .history-card-delete-btn,
+.history-record-card:focus-within .history-card-delete-btn,
+.history-record-card.selected .history-card-delete-btn {
+  opacity: 1;
+}
+
+.history-card-delete-btn:hover {
+  border-color: rgba(255, 107, 120, 0.45);
+  background: rgba(255, 85, 95, 0.16);
+  color: #ffa5ad;
 }
 
 .history-record-card::before {
@@ -397,6 +570,11 @@
 
 .history-card-defect {
   color: #ff959c;
+  font-weight: 600;
+}
+
+.history-card-review {
+  color: #f4d38a;
   font-weight: 600;
 }
 
@@ -636,6 +814,20 @@
   box-shadow: 0 0 12px rgba(104, 227, 194, 0.28);
 }
 
+.history-banner-delete-confirm {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 14px;
+  border-bottom: 1px solid rgba(255, 107, 120, 0.4);
+  background: rgba(45, 20, 25, 0.86);
+  color: #ffd0d5;
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+
 /* Stage & Panes */
 
 .inspection-stage {
@@ -873,6 +1065,11 @@
   color: #ff959c;
 }
 
+.compare-badge.review {
+  background: rgba(239, 195, 108, 0.2);
+  color: #f4d38a;
+}
+
 .compare-badge.template {
   background: rgba(77, 212, 255, 0.16);
   color: #7ee2ff;
@@ -904,6 +1101,7 @@
 }
 
 .legend-ok { --legend-color: #60f2a7; }
+.legend-review { --legend-color: #efc36c; }
 .legend-defect, .legend-missing { --legend-color: #ff7079; }
 .legend-template { --legend-color: #4dd4ff; }
 .inspection-legend .legend-missing::before,

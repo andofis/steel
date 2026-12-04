@@ -144,6 +144,29 @@ def display_hole(box, mask, origin, width, height, cut_x):
     }
 
 
+def _overlap_arrays(pixels, origin, other_pixels, other_origin):
+    """Return foreground overlap and the first mask's offset into the second mask's grid."""
+    x, y = origin
+    rows, cols = pixels.shape
+    other_x, other_y = other_origin
+    other_rows, other_cols = other_pixels.shape
+    top, bottom = max(y, other_y), min(y + rows, other_y + other_rows)
+    if top >= bottom:
+        return 0, 0
+    best_overlap, offset = 0, 0
+    base = ((other_x - x) % WORK_WIDTH) + x
+    for start in (base - WORK_WIDTH, base):
+        left, right = max(x, start), min(x + cols, start + other_cols)
+        if left >= right:
+            continue
+        part = pixels[top - y:bottom - y, left - x:right - x]
+        complete = other_pixels[top - other_y:bottom - other_y, left - start:right - start]
+        overlap = int(np.count_nonzero(part & complete))
+        if overlap > best_overlap:
+            best_overlap, offset = overlap, other_x - start
+    return best_overlap, offset
+
+
 def _overlap_with_full_mask(pixels, origin, full, full_origin):
     """Return the foreground overlap and the fragment's offset into the full mask's grid."""
     x, y = origin
@@ -153,21 +176,10 @@ def _overlap_with_full_mask(pixels, origin, full, full_origin):
     top, bottom = max(y, other_y), min(y + rows, other_y + other_rows)
     if top >= bottom:
         return 0, 0
-    mask = None
-    best_overlap, offset = 0, 0
-    for shift in (-WORK_WIDTH, 0, WORK_WIDTH):
-        start = other_x + shift
-        left, right = max(x, start), min(x + cols, start + other_cols)
-        if left >= right:
-            continue
-        if mask is None:
-            mask = full.unpack()
-        part = pixels[top - y:bottom - y, left - x:right - x]
-        complete = mask[top - other_y:bottom - other_y, left - start:right - start]
-        overlap = np.count_nonzero(part & complete)
-        if overlap > best_overlap:
-            best_overlap, offset = overlap, -shift
-    return best_overlap, offset
+    base = ((other_x - x) % WORK_WIDTH) + x
+    if not any(max(x, start) < min(x + cols, start + other_cols) for start in (base - WORK_WIDTH, base)):
+        return 0, 0
+    return _overlap_arrays(pixels, origin, full.unpack(), full_origin)
 
 
 def _has_interior_view(box, pixels, origin):
@@ -231,6 +243,22 @@ def _resolve_edge_masks(kept, found):
     return discarded, joins
 
 
+def _suppress_nested_masks(candidates):
+    """Drop weaker duplicate detections whose masks are covered by a higher-confidence hole mask."""
+    kept = []
+    for candidate in sorted(candidates, key=lambda item: (-item[0].score, -item[3])):
+        _, origin, pixels, area = candidate
+        if area <= 0:
+            continue
+        if any(
+            _overlap_arrays(pixels, origin, other_pixels, other_origin)[0] >= FRAGMENT_MASK_COVERAGE * area
+            for _, other_origin, other_pixels, _ in kept
+        ):
+            continue
+        kept.append(candidate)
+    return kept
+
+
 def segment(image, cut_x, runner):
     height, width = image.shape
     if (width, height) == WORKING_SIZE:
@@ -273,14 +301,17 @@ def segment(image, cut_x, runner):
 
     kept = merge_holes(list(found), WORK_WIDTH)
     discarded, joins = _resolve_edge_masks(kept, found)
-    holes = []
+    candidates = []
     for key in kept:
         if key in discarded:
             continue
         packed = found[key]
-        origin, pixels = packed.origin, packed.unpack()
+        origin, pixels = _working_origin(key.tile, packed.origin), packed.unpack()
         if key in joins:
-            plane, pixels = _combine_masks(_working_origin(key.tile, origin), pixels, joins[key])
-            origin = plane[0] - key.tile[0], plane[1] - key.tile[1]
-        holes.append(display_hole(key, pixels, origin, width, height, cut_x))
+            origin, pixels = _combine_masks(origin, pixels, joins[key])
+        candidates.append((key, origin, pixels, int(np.count_nonzero(pixels))))
+    holes = [
+        display_hole(key, pixels, (origin[0] - key.tile[0], origin[1] - key.tile[1]), width, height, cut_x)
+        for key, origin, pixels, _ in _suppress_nested_masks(candidates)
+    ]
     return holes

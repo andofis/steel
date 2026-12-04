@@ -76,6 +76,62 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(holes, [])
         self.assertEqual(len(uncorroborated), 3)
 
+    def test_suppresses_nested_interior_submask_with_low_iou_while_keeping_distinct_holes(self):
+        # Reproduces pipe_20261204_100846_739 hole #2: bright reflection inside an oblong hole
+        # produces a low-confidence partial sub-mask (IoU ~0.30, mask coverage ~1.0) inside the full mask.
+        width, height = WORKING_SIZE
+        tile = (576, 5376)
+        other_tile = (288, 5376)
+        full = project_tile_box(tile, (63, 246, 137, 364, 0.9536), width, height, TILE)
+        nested_same_tile = project_tile_box(tile, (81, 246, 137, 287, 0.2556), width, height, TILE)
+        nested_other_tile = project_tile_box(other_tile, (369, 246, 425, 287, 0.31), width, height, TILE)
+        full_pixels = np.ones((118, 74), dtype=np.uint8)
+        sub_pixels = np.ones((41, 56), dtype=np.uint8)
+
+        # Two nearby diagonal holes with overlapping bounding boxes must both survive if masks are disjoint.
+        diag_a = project_tile_box(tile, (200, 100, 260, 160, 0.92), width, height, TILE)
+        diag_b = project_tile_box(tile, (210, 110, 250, 150, 0.72), width, height, TILE)
+        mask_a = np.zeros((60, 60), dtype=np.uint8)
+        mask_a[:18, :18] = 1
+        mask_a[42:, 42:] = 1
+        mask_b = np.zeros((40, 40), dtype=np.uint8)
+        mask_b[:15, 25:] = 1
+
+        candidates = {
+            tile: [
+                (full, PackedMask((63, 246), full_pixels.shape, np.packbits(full_pixels))),
+                (nested_same_tile, PackedMask((81, 246), sub_pixels.shape, np.packbits(sub_pixels))),
+                (diag_a, PackedMask((200, 100), mask_a.shape, np.packbits(mask_a))),
+                (diag_b, PackedMask((210, 110), mask_b.shape, np.packbits(mask_b))),
+            ],
+            other_tile: [
+                (nested_other_tile, PackedMask((369, 246), sub_pixels.shape, np.packbits(sub_pixels))),
+            ],
+        }
+        with patch("inference_service.pipeline.WINDOWS", tuple(candidates)), patch(
+            "inference_service.pipeline.tile_masks", side_effect=lambda t, *_: iter(candidates[t]),
+        ):
+            holes = segment(np.zeros((height, width), dtype=np.uint8), 0, FakeRunner())
+        self.assertEqual(len(holes), 3)
+        self.assertEqual([h["area"] for h in holes], [float(118 * 74), float(18 * 18 * 2), float(15 * 15)])
+
+    def test_suppresses_nested_interior_submask_across_zero_wrap(self):
+        width, height = WORKING_SIZE
+        wrap_tile, zero_tile = (864, 0), (0, 0)
+        full = project_tile_box(wrap_tile, (260, 100, 340, 220, 0.94), width, height, TILE)
+        sub = project_tile_box(zero_tile, (10, 110, 45, 150, 0.28), width, height, TILE)
+        full_pixels = np.ones((120, 80), dtype=np.uint8)
+        sub_pixels = np.ones((40, 35), dtype=np.uint8)
+        candidates = {
+            wrap_tile: [(full, PackedMask((260, 100), full_pixels.shape, np.packbits(full_pixels)))],
+            zero_tile: [(sub, PackedMask((10, 110), sub_pixels.shape, np.packbits(sub_pixels)))],
+        }
+        with patch("inference_service.pipeline.WINDOWS", tuple(candidates)), patch(
+            "inference_service.pipeline.tile_masks", side_effect=lambda t, *_: iter(candidates[t]),
+        ):
+            holes = segment(np.zeros((height, width), dtype=np.uint8), 0, FakeRunner())
+        self.assertEqual([h["area"] for h in holes], [float(120 * 80)])
+
     def test_merges_complementary_edge_pixels_into_one_mask_across_zero(self):
         width, height = WORKING_SIZE
         views = [(0, 0), (576, 0)]

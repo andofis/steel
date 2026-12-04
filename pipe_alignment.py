@@ -288,25 +288,50 @@ def _result(status, reason, alignment=None, findings=()):
     return dict(status=status, reason=reason, alignment=alignment, findings=list(findings))
 
 
+def _raw_review_findings(sample):
+    width = sample.grid[0]
+    findings = []
+    for hole in sample.holes:
+        finding = _finding('review', hole.center, hole.contours, width)
+        finding['suspect_kind'] = 'unaligned'
+        finding['area'] = round(float(hole.area), 1)
+        finding['score'] = round(float(hole.score), 4)
+        if hole.score < _MIN_ANCHOR_SCORE:
+            finding['low_confidence'] = True
+        findings.append(finding)
+    return findings
+
+
 def _compare(template, sample, pose, alignment, errors, limits, reliable,
              projected, surface=None):
+    review_reasons = []
     position = limits['position_pct'] / 100
     allowed = position + _EPS
     matches, distance = _mutual_pairs(errors[None, ...], allowed)
     matches = matches[0]
     open_reference = ~matches.any(axis=1)
     open_sample = ~matches.any(axis=0)
-    if np.any(np.isfinite(distance[0]) & (open_reference[:, None] | open_sample)):
-        return _result('review', '同一预期孔位附近有多个候选，无法确定孔洞对应关系。', alignment)
+    ambiguous_pos = np.isfinite(distance[0]) & (open_reference[:, None] | open_sample)
+    if np.any(ambiguous_pos):
+        review_reasons.append('同一预期孔位附近有多个候选，无法确定孔洞对应关系。')
+    ambiguous_ref = ambiguous_pos.any(axis=1) & open_reference
+    ambiguous_sample = ambiguous_pos.any(axis=0) & open_sample
 
     # Only pair shifted holes after reserving the position-consistent matches.
     # The local window is wider than the defect limit but small on the pipe.
     shift_window = min(.05, max(.025, 3 * position))
     shifted = ((np.abs(errors) <= shift_window + _EPS).all(axis=2)
-               & open_reference[:, None] & open_sample)
-    if np.any(shifted.sum(axis=0) > 1) or np.any(shifted.sum(axis=1) > 1):
-        return _result('review', '附近有多个错位候选，无法确定孔洞对应关系。', alignment)
-    pairs = dict(zip(*np.nonzero(matches | shifted)))
+               & open_reference[:, None] & open_sample
+               & ~ambiguous_ref[:, None] & ~ambiguous_sample)
+    row_counts = shifted.sum(axis=1)
+    col_counts = shifted.sum(axis=0)
+    if np.any(col_counts > 1) or np.any(row_counts > 1):
+        review_reasons.append('附近有多个错位候选，无法确定孔洞对应关系。')
+    unique_shifted = shifted & (row_counts[:, None] == 1) & (col_counts[None, :] == 1)
+    competing_shifted = shifted & ~unique_shifted
+    ambiguous_ref = ambiguous_ref | competing_shifted.any(axis=1)
+    ambiguous_sample = ambiguous_sample | competing_shifted.any(axis=0)
+    pairs = dict(zip(*np.nonzero(matches | unique_shifted)))
 
     projected = projected * sample.grid - [sample.cut, 0]
     width, axial_span = sample.grid
@@ -317,14 +342,24 @@ def _compare(template, sample, pose, alignment, errors, limits, reliable,
     for index, (ref, center) in enumerate(zip(template.holes, projected)):
         ref_local = _local_contours(ref, template)
         ref_contours = [center + contour * sample.grid * pose.sign for contour in ref_local]
-        if (not -axial_epsilon <= center[1] <= axial_span + axial_epsilon
-                or any(np.any((c[:, 1] < -axial_epsilon) | (c[:, 1] > axial_span + axial_epsilon))
-                       for c in ref_contours)):
-            return _result('review', '待检图像未覆盖预期孔洞的全部轴向范围。', alignment)
+        out_of_range = (
+            not -axial_epsilon <= center[1] <= axial_span + axial_epsilon
+            or any(np.any((c[:, 1] < -axial_epsilon) | (c[:, 1] > axial_span + axial_epsilon))
+                   for c in ref_contours)
+        )
+        if out_of_range:
+            review_reasons.append('待检图像未覆盖预期孔洞的全部轴向范围。')
         for coordinates in [center, *ref_contours]:
             coordinates[..., 1] = np.clip(coordinates[..., 1], 0, np.nextafter(axial_span, 0))
         if index not in pairs:
-            finding = _finding('missing', center, ref_contours, width)
+            if out_of_range:
+                finding = _finding('review', center, ref_contours, width)
+                finding['suspect_kind'] = 'out_of_range'
+            elif ambiguous_ref[index]:
+                finding = _finding('review', center, ref_contours, width)
+                finding['suspect_kind'] = 'ambiguous_ref'
+            else:
+                finding = _finding('missing', center, ref_contours, width)
             finding['template_index'] = index + 1
             finding['reference_area'] = round(float(ref.area / area_scale), 1)
             findings.append(finding)
@@ -335,7 +370,7 @@ def _compare(template, sample, pose, alignment, errors, limits, reliable,
         iou = _shape_iou(ref_local, _local_contours(actual, sample),
                          template.grid, sample.grid, pose.sign)
         kind = 'ok'
-        if shifted[index, actual_index]:
+        if unique_shifted[index, actual_index]:
             kind = 'shifted'
         elif abs(actual.area * area_scale - ref.area) > ref.area * (limits['size_pct'] / 100 + _EPS):
             kind = 'size'
@@ -344,9 +379,21 @@ def _compare(template, sample, pose, alignment, errors, limits, reliable,
                 skipped_shapes += 1
             elif iou + _EPS < limits['shape_iou']:
                 kind = 'shape'
-        if kind != 'ok' and not reliable[actual_index]:
-            return _result('review', '疑似异常孔洞的置信度不足，需复核。', alignment)
+        suspect_kind = None
+        low_confidence = False
+        if out_of_range:
+            suspect_kind = 'out_of_range' if kind == 'ok' else kind
+            kind = 'review'
+        elif kind != 'ok' and not reliable[actual_index]:
+            review_reasons.append('疑似异常孔洞的置信度不足，需复核。')
+            suspect_kind = kind
+            low_confidence = True
+            kind = 'review'
         finding = _finding(kind, actual.center, actual.contours, width)
+        if suspect_kind is not None:
+            finding['suspect_kind'] = suspect_kind
+        if low_confidence:
+            finding['low_confidence'] = True
         finding['template_index'] = index + 1
         finding['reference_center'] = _wrap_display(center, width)
         finding['reference_contours'] = [_wrap_display(contour, width) for contour in ref_contours]
@@ -361,18 +408,40 @@ def _compare(template, sample, pose, alignment, errors, limits, reliable,
         findings.append(finding)
 
     paired = set(pairs.values())
-    unmatched = [i for i in range(len(reliable)) if i not in paired]
+    ambiguous_set = set()
+    for raw_index in np.flatnonzero(ambiguous_sample):
+        index = int(raw_index)
+        if index in paired:
+            continue
+        ambiguous_set.add(index)
+        hole = sample.holes[index]
+        finding = _finding('review', hole.center, hole.contours, width)
+        finding['suspect_kind'] = 'ambiguous'
+        finding['area'] = round(float(hole.area), 1)
+        finding['score'] = round(float(hole.score), 4)
+        if not reliable[index]:
+            finding['low_confidence'] = True
+        findings.append(finding)
+
+    unmatched = [i for i in range(len(reliable)) if i not in paired and i not in ambiguous_set]
     extras = [i for i in unmatched if surface is None or not _same_end_pattern(surface, sample, i)]
     if any(not reliable[index] for index in extras):
-        return _result('review', '未匹配孔洞的置信度不足，需复核。', alignment)
+        review_reasons.append('未匹配孔洞的置信度不足，需复核。')
     for index in extras:
         hole = sample.holes[index]
-        finding = _finding('extra', hole.center, hole.contours, width)
+        if not reliable[index]:
+            finding = _finding('review', hole.center, hole.contours, width)
+            finding['suspect_kind'] = 'extra'
+            finding['low_confidence'] = True
+        else:
+            finding = _finding('extra', hole.center, hole.contours, width)
         finding['area'] = round(float(hole.area), 1)
         finding['score'] = round(float(hole.score), 4)
         findings.append(finding)
     if len(unmatched) > len(extras):
         alignment['confirmed_end_marks'] = len(unmatched) - len(extras)
+    if review_reasons:
+        return _result('review', review_reasons[0], alignment, findings)
     defects = sum(finding['kind'] != 'ok' for finding in findings)
     reason = f'发现 {defects} 处孔洞异常。' if defects else '孔洞检测结果符合设定公差。'
     if skipped_shapes:
@@ -450,7 +519,8 @@ def inspect_pipe(template, sample, tolerances, *, surface_pngs=None, surface_con
     template_pipe, sample_pipe = pipes
 
     if min(len(template_pipe.holes), len(sample_pipe.holes)) < 3:
-        return _result('review', '孔洞数量不足，无法可靠对齐。')
+        return _result('review', '孔洞数量不足，无法可靠对齐。',
+                       findings=_raw_review_findings(sample_pipe))
     reliable = np.array([hole.score >= _MIN_ANCHOR_SCORE for hole in sample_pipe.holes])
     position = limits['position_pct'] / 100
     corrected = (_surface_pose(template_pipe, sample_pipe, surface_pngs, position, reliable,
@@ -460,7 +530,7 @@ def inspect_pipe(template, sample, tolerances, *, surface_pngs=None, surface_con
     if corrected is None:
         pose, reason = _fit(template_pipe, sample_pipe, position, reliable)
         if pose is None:
-            return _result('review', reason)
+            return _result('review', reason, findings=_raw_review_findings(sample_pipe))
         projected = template_pipe.centers * pose.sign + pose.shift + [0, int(pose.flipped)]
     else:
         pose, projected, surface = corrected
@@ -482,7 +552,8 @@ def inspect_pipe(template, sample, tolerances, *, surface_pngs=None, surface_con
         violations.append('周向旋转')
     if abs(axial) > limits['max_axial_pct'] + 100 * _EPS:
         violations.append('轴向偏移')
+    comparison = _compare(template_pipe, sample_pipe, pose, alignment, errors, limits, reliable, projected, surface)
     if violations:
-        return _result('review', f'对齐所需的{"和".join(violations)}超出允许范围。', alignment)
-
-    return _compare(template_pipe, sample_pipe, pose, alignment, errors, limits, reliable, projected, surface)
+        return _result('review', f'对齐所需的{"和".join(violations)}超出允许范围。',
+                       comparison['alignment'], comparison['findings'])
+    return comparison
