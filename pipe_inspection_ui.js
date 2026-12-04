@@ -174,6 +174,12 @@
   let liveRetryImage = false;
   let liveResult = null;
   let liveWatchController = null;
+  let latestServerPipeId = "";
+  let latestServerCapturedAt = "";
+  let dismissedLivePipeId = "";
+  let dismissedLiveCapturedAt = "";
+  let lastSeenSaveAttempt = "";
+  let liveResetToken = 0;
   let lastCheckedAttempt = "";
   let lastCompletedSaveKey = "";
   let lastHistorySyncedKey = "";
@@ -198,7 +204,6 @@
   let historyListError = "";
   let historyLoadedOnce = false;
   let lastHistorySignature = "";
-  let livePendingUpdate = false;
   let historyBatchMode = false;
   let selectedBatchIds = new Set();
   let pendingDeleteFolders = [];
@@ -361,8 +366,7 @@
     historyModeBadge.dataset.mode = historyMode ? "history" : "live";
     historyModeBadge.textContent = historyMode ? "历史回看" : "实时跟踪";
     historyReturnLiveBtn.hidden = !historyMode;
-    historyReturnLiveBtn.classList.toggle("has-live-update", livePendingUpdate);
-    historyReturnLiveBtn.textContent = livePendingUpdate ? "有新结果 · 返回实时" : "返回实时最新";
+    historyReturnLiveBtn.textContent = "返回实时检测";
 
     historyBanner.hidden = !historyMode;
     verdictSourceBadge.hidden = !historyMode;
@@ -387,8 +391,7 @@
     historyNextBtn.disabled = idx < 0 || idx >= historyItems.length - 1;
     historyOpenFolderBtn.disabled = !selectedHistoryId || historyDeleting;
     historyDeleteBtn.disabled = !selectedHistoryId || historyDeleting;
-    historyBackToLiveBtn.classList.toggle("has-live-update", livePendingUpdate);
-    historyBackToLiveBtn.textContent = livePendingUpdate ? "有新结果 · 返回实时" : "返回实时检测";
+    historyBackToLiveBtn.textContent = "返回实时检测";
   }
 
   function updateControls() {
@@ -873,6 +876,7 @@
     if (viewMode === "current") {
       if (!findings.length) {
         compareDrawer.hidden = true;
+        compareDrawer.open = false;
         return;
       }
       compareDrawer.hidden = false;
@@ -1626,15 +1630,74 @@
     if (!historyMode) return;
     if (pendingDeleteSource === "banner") closeHistoryDeleteConfirm();
     historyDetailController?.abort();
+    historyDetailController = null;
+    liveWatchController?.abort();
+    liveWatchController = null;
+    liveResetToken += 1;
+
+    const serverState = window.consoleBus?.getServerState?.();
+    const serverLatest = serverState?.latest_unwrapped;
+    const suppressPipeId = livePipeId || latestServerPipeId || serverLatest?.pipe_id || dismissedLivePipeId;
+    const suppressStamp = livePipeId
+      ? liveCapturedAt
+      : (latestServerPipeId
+        ? latestServerCapturedAt
+        : (serverLatest?.pipe_id ? (serverLatest.captured_at || "") : dismissedLiveCapturedAt));
+    const suppressAttempt = lastSeenSaveAttempt || serverState?.save_pipe_id || "";
+    if (suppressPipeId) {
+      dismissedLivePipeId = suppressPipeId;
+      dismissedLiveCapturedAt = suppressStamp;
+    }
+    if (suppressAttempt) {
+      lastCheckedAttempt = suppressAttempt;
+    }
+
     historyMode = false;
     selectedHistoryId = "";
     historyRecord = null;
     historyLoading = false;
     historyDetailError = "";
-    livePendingUpdate = false;
+
+    livePipeId = "";
+    liveCapturedAt = "";
+    liveCaptureUrl = "";
+    liveCaptureDims = null;
+    liveRetryImage = false;
+    liveResult = null;
+    error = "";
+
+    viewMode = "current";
+    selectedCompareKey = "";
+    zoom = null;
+    templateLoadingId = "";
+    viewerStage.dataset.mode = "current";
+    templatePane.hidden = true;
+    currentPane.hidden = false;
+    currentPaneBar.hidden = true;
+    templateImage.classList.remove("flipped-view");
+    image.parentElement.style.width = "";
+    templateImage.parentElement.style.width = "";
+    templateScroll.scrollTo(0, 0);
+    if (templateDetail && templateDetail.id !== currentTemplateId()) {
+      templateDetail = null;
+      templateLoadedId = "";
+      templateImage.hidden = true;
+      templateImage.removeAttribute("src");
+      templateCanvas.hidden = true;
+    }
+    showCurrentRefOverlay.checked = false;
+    compareDrawer.open = false;
+    compareDrawer.hidden = true;
+    compareDrawerTitle.textContent = "孔洞对比明细";
+    compareDrawerSummary.textContent = "";
+    historyBannerText.textContent = "";
+    historyBannerMeta.textContent = "";
+    deleteConfirm.hidden = true;
+    form.hidden = true;
+    form.reset();
+
     renderHistoryList();
     renderCurrentSurface();
-    if (livePipeId) void watchLiveResult();
   }
 
   function stepHistory(delta) {
@@ -1684,10 +1747,6 @@
       } while (liveResult?.status === "pending");
 
       if (liveResult && liveResult.status !== "pending") {
-        if (historyMode && (wasPending || notifyNew)) {
-          livePendingUpdate = true;
-          updateHistoryBanner();
-        }
         const syncKey = `${targetPipe}:${liveResult.status}`;
         if (liveResult.status !== "template" &&
             (wasPending || notifyNew || !historyLoadedOnce || lastHistorySyncedKey !== syncKey)) {
@@ -1731,11 +1790,22 @@
   function handleLiveCapture(capture) {
     if (!capture?.pipe_id || !capture.url) return;
     const stamp = capture.captured_at || "";
+    if (stamp ? (!latestServerCapturedAt || stamp >= latestServerCapturedAt) : !latestServerCapturedAt) {
+      latestServerPipeId = capture.pipe_id;
+      latestServerCapturedAt = stamp;
+    }
+    const hadDismissedLive = Boolean(dismissedLivePipeId);
+    if (dismissedLivePipeId) {
+      if (capture.pipe_id === dismissedLivePipeId) return;
+      if (stamp && dismissedLiveCapturedAt && stamp < dismissedLiveCapturedAt) return;
+      dismissedLivePipeId = "";
+      dismissedLiveCapturedAt = "";
+    }
     if (stamp && stamp < liveCapturedAt) return;
     const changed = livePipeId !== capture.pipe_id;
     if (!changed && !liveRetryImage) return;
 
-    const hadPreviousLive = Boolean(livePipeId);
+    const hadPreviousLive = Boolean(livePipeId || hadDismissedLive);
     livePipeId = capture.pipe_id;
     liveCapturedAt = stamp;
     liveCaptureUrl = capture.url;
@@ -1750,10 +1820,6 @@
     }
 
     if (historyMode) {
-      if (changed && hadPreviousLive) {
-        livePendingUpdate = true;
-        updateHistoryBanner();
-      }
       renderHistoryList();
       if (changed) void watchLiveResult({ notifyNew: hadPreviousLive });
       return;
@@ -1784,6 +1850,7 @@
 
     const attempt = serverState.save_pipe_id;
     const phase = serverState.save_phase;
+    if (attempt) lastSeenSaveAttempt = attempt;
     if (attempt && (phase === "completed" || phase === "failed")) {
       const saveKey = `${attempt}:${phase}`;
       if (saveKey !== lastCompletedSaveKey) {
@@ -1793,21 +1860,20 @@
     }
 
     // A failed or skipped capture can have a verdict even when it produced no panorama.
-    if (settings?.enabled && attempt && attempt !== livePipeId && attempt !== lastCheckedAttempt &&
+    if (settings?.enabled && attempt && attempt !== livePipeId && attempt !== dismissedLivePipeId &&
+        attempt !== lastCheckedAttempt &&
         ["raw_saving", "raw_saved", "completed", "failed"].includes(phase)) {
       const displayed = livePipeId;
+      const resetToken = liveResetToken;
       try {
         const data = await api(`/result?${new URLSearchParams({ pipe: attempt })}`);
-        if (displayed === livePipeId &&
+        if (resetToken === liveResetToken && displayed === livePipeId &&
             (data.result?.status === "error" || data.result?.status === "review")) {
           lastCheckedAttempt = attempt;
           liveWatchController?.abort();
           liveResult = data.result;
           void refreshHistory({ silent: true });
-          if (historyMode) {
-            livePendingUpdate = true;
-            updateHistoryBanner();
-          } else {
+          if (!historyMode) {
             showStatus();
             drawOverlay();
           }
@@ -1833,7 +1899,7 @@
   templateScroll.addEventListener("scroll", () => syncScroll(templateScroll, scroll), { passive: true });
 
   image.addEventListener("load", () => {
-    if (image.dataset.loadToken !== String(imageLoadToken)) return;
+    if (image.dataset.loadToken !== String(imageLoadToken) || !image.getAttribute("src")) return;
     image.hidden = false;
     placeholder.hidden = true;
     sizeImages();
@@ -1842,7 +1908,7 @@
     drawOverlay();
   });
   image.addEventListener("error", () => {
-    if (image.dataset.loadToken !== String(imageLoadToken)) return;
+    if (image.dataset.loadToken !== String(imageLoadToken) || !image.getAttribute("src")) return;
     image.hidden = true;
     canvas.hidden = true;
     placeholder.hidden = false;
@@ -1858,6 +1924,7 @@
   });
 
   templateImage.addEventListener("load", () => {
+    if (!templateImage.getAttribute("src")) return;
     templateImage.hidden = false;
     templatePlaceholder.hidden = true;
     templateImageError = false;
@@ -1866,6 +1933,7 @@
     drawTemplateOverlay();
   });
   templateImage.addEventListener("error", () => {
+    if (!templateImage.getAttribute("src")) return;
     templateImageError = true;
     templateImage.hidden = true;
     templateCanvas.hidden = true;
