@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from hikrobot_camera import HikRobotService
-from pipe_inspection import PipeInspection, PipelineCoordinator
+from pipe_inspection import PipeInspection, PipelineCoordinator, _normalize_archived_result
 
 try:
     import cv2 as _cv2
@@ -169,7 +169,7 @@ class CaptureHandler(http.server.SimpleHTTPRequestHandler):
                         try:
                             archived = json.loads(Path(latest["file"]).with_name("inspection.json").read_text(encoding="utf-8"))
                             if isinstance(archived, dict) and archived.get("pipe_id") == pipe_id:
-                                result = archived
+                                result = _normalize_archived_result(archived)
                         except (OSError, ValueError):
                             pass
                 self.send_json({"ok": True, "result": result})

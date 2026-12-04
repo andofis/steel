@@ -203,6 +203,7 @@
   let latestServerCapturedAt = "";
   let dismissedLivePipeId = "";
   let dismissedLiveCapturedAt = "";
+  let initialServerStateSynced = false;
   let lastSeenSaveAttempt = "";
   let liveResetToken = 0;
   let lastCheckedAttempt = "";
@@ -1906,6 +1907,13 @@
   function handleLiveCapture(capture) {
     if (!capture?.pipe_id || !capture.url) return;
     const stamp = capture.captured_at || "";
+    if (!initialServerStateSynced && !dismissedLivePipeId && !livePipeId && capture.archive_status !== "pending") {
+      latestServerPipeId = capture.pipe_id;
+      latestServerCapturedAt = stamp;
+      dismissedLivePipeId = capture.pipe_id;
+      dismissedLiveCapturedAt = stamp;
+      return;
+    }
     if (stamp ? (!latestServerCapturedAt || stamp >= latestServerCapturedAt) : !latestServerCapturedAt) {
       latestServerPipeId = capture.pipe_id;
       latestServerCapturedAt = stamp;
@@ -1948,6 +1956,30 @@
 
   async function handleConsoleState(serverState) {
     if (!serverState) return;
+    if (!initialServerStateSynced) {
+      initialServerStateSynced = true;
+      const baseline = serverState.latest_unwrapped;
+      if (baseline?.pipe_id) {
+        const baselineStamp = baseline.captured_at || "";
+        if (baselineStamp ? (!latestServerCapturedAt || baselineStamp >= latestServerCapturedAt) : !latestServerCapturedAt) {
+          latestServerPipeId = baseline.pipe_id;
+          latestServerCapturedAt = baselineStamp;
+        }
+        if (!livePipeId && !dismissedLivePipeId) {
+          dismissedLivePipeId = baseline.pipe_id;
+          dismissedLiveCapturedAt = baselineStamp;
+        }
+      }
+      if (serverState.save_pipe_id) {
+        lastSeenSaveAttempt = serverState.save_pipe_id;
+        if (["raw_saving", "raw_saved", "completed", "failed"].includes(serverState.save_phase)) {
+          lastCheckedAttempt = serverState.save_pipe_id;
+        }
+        if (serverState.save_phase === "completed" || serverState.save_phase === "failed") {
+          lastCompletedSaveKey = `${serverState.save_pipe_id}:${serverState.save_phase}`;
+        }
+      }
+    }
     if (serverState.mode && serverState.mode !== captureMode) {
       captureMode = serverState.mode;
       updateLineState();
